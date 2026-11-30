@@ -9,17 +9,19 @@
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#1C1917">
 
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,700;0,900;1,400&family=DM+Sans:opsz,wght@9..40,300;9..40,400;9..40,500;9..40,600;9..40,700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+
+<!-- Fuentes locales (sin depender de Google Fonts: funcionan sin conexión desde la primera visita) -->
+<link rel="stylesheet" href="fonts/fonts.css">
 
 <!-- Quill Editor Assets -->
 <link href="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.snow.css" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.js"></script>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
-<script src="https://unpkg.com/pizzip@3.1.4/dist/pizzip.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="libs/FileSaver.min.js"></script>
+<script src="libs/pizzip.min.js"></script>
+<script src="libs/jszip.min.js"></script>
 
 <!-- Script de Rastreo Silencioso con Firebase RTDB -->
 <script type="module">
@@ -73,6 +75,7 @@
   <div class="header-badge">Centro de Archivos TESCI</div>
   <h1>Generador de Formatos</h1>
   <p>Formatos de Evidencia FO-205P11000-14 Ver 0.1.0</p>
+  <p><a href="genportevs.html" style="color:inherit;text-decoration:underline;font-size:.85rem">📁 Ir al Generador de Portafolios →</a></p>
 </header>
 
 <main class="layout-wrapper">
@@ -355,7 +358,12 @@
 <script type="module" src="app.js"></script>
 <!-- Módulos opcionales: se ejecutan en este orden, después de app.js -->
 <script type="module" src="equipos.js"></script>
+<script type="module" src="materias.js"></script>
+<script type="module" src="competencias.js"></script>
+<script type="module" src="ocultar.js"></script>
 <script type="module" src="imagenes.js"></script>
 <script type="module" src="editor-visual.js"></script>
+<script type="module" src="pdf.js"></script>
+<script type="module" src="teclado.js"></script>
 </body>
 </html>

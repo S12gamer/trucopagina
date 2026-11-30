@@ -1,16 +1,18 @@
 /**
  * imagenes.js  (EXPERIMENTAL)
  * ─────────────────────────────────────────────────────────
- * Inserta imágenes directamente en el .docx: alineación por imagen (izq./centro/der.),
+* Inserta imágenes directamente en el .docx: alineación por imagen (izq./centro/der.),
  * ancho, pie de imagen numerado y ubicación al final o justo después de un párrafo
- * del texto adicional (los párrafos se detectan solos).
+ * del texto adicional (los párrafos se detectan solos). También convierte los saltos de
+ * página con orientación ([[pagina-horizontal]] / [[pagina-vertical]]) en secciones reales.
  * Se engancha a PizZip.generate, así que sirve tanto para «Generar Documento» como
- * para la vista previa. Depende de window.GF (puente al final de app.js).
+ * para la vista previa.
+ * Depende de window.GF (puente al final de app.js).
  * ─────────────────────────────────────────────────────────
  */
 const GF = window.GF;
 if (!GF) {
-  console.error("[imagenes.js] No se encontró window.GF: app.js no terminó de cargar. Revisa la pestaña Red/Consola; casi siempre es un archivo que falta o no se subió (index.html, app.js, pwa.js, equipos.js, imagenes.js, editor-visual.js, styles.css, sw.js, manifest.webmanifest).");
+  console.error("[imagenes.js] No se encontró window.GF: app.js no terminó de cargar. Revisa la pestaña Red/Consola; casi siempre es un archivo que falta o no se subió (index.html, app.js, pwa.js, equipos.js, imagenes.js, editor-visual.js).");
 } else (function () {
   "use strict";
   const $ = id => document.getElementById(id);
@@ -329,13 +331,43 @@ if (!GF) {
     zip.file("word/document.xml", xml);
   }
 
+
+  // Convierte los saltos de sección provisionales en <w:sectPr> reales (copia del de la plantilla, vertical u horizontal)
+  function aplicarOrientaciones(zip) {
+    const f = zip.file("word/document.xml"); if (!f) return;
+    let xml = f.asText();
+    const re = /<w:sectPr><w:pgSz w:w="([13])" w:h="2"\/><\/w:sectPr>/g;
+    const cierres = [...xml.matchAll(re)].map(m => (m[1] === "1" ? "v" : "h"));
+    if (!cierres.length) return;
+    const fin = xml.lastIndexOf("<w:sectPr"); if (fin < 0) return;
+    const bm = /^<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/.exec(xml.slice(fin)); if (!bm) return;
+    const base = bm[0], sz = /<w:pgSz\b[^>]*\/>/.exec(base); if (!sz) return;
+    const W = +(/w:w="(\d+)"/.exec(sz[0]) || [])[1], H = +(/w:h="(\d+)"/.exec(sz[0]) || [])[1]; if (!W || !H) return;
+    const lo = Math.min(W, H), hi = Math.max(W, H);
+    const variante = (o, primera, marca) => {
+      let t = base.replace(sz[0], o === "h" ? `<w:pgSz w:w="${hi}" w:h="${lo}" w:orient="landscape"/>` : `<w:pgSz w:w="${lo}" w:h="${hi}"/>`);
+      if (!primera) t = t.replace(/<w:titlePg\s*\/>/, "");
+      return marca ? t.replace(/^<w:sectPr\b([^>]*)>/, (m, a) => '<w:sectPr' + a.replace(/\s+w:rsidR="[^"]*"/, "") + ' w:rsidR="00D7A001">') : t;
+    };
+    const finalO = cierres[cierres.length - 1] === "v" ? "h" : "v";
+    xml = xml.slice(0, fin) + variante(finalO, false, false) + xml.slice(fin + base.length);
+    let n = 0;
+    xml = xml.replace(re, (m, c) => variante(c === "1" ? "v" : "h", n++ === 0, true));
+    xml = xml.replace(/(<\/w:sectPr><\/w:pPr>(?:<w:bookmarkStart[^>]*\/><w:bookmarkEnd[^>]*\/>)*<\/w:p>)(\s*<w:sectPr)/, "$1<w:p/>$2");
+    zip.file("word/document.xml", xml);
+  }
+
   // Se engancha al empaquetado: así sirve tanto para «Generar documento» como para la vista previa.
   if (window.PizZip && PizZip.prototype && typeof PizZip.prototype.generate === "function") {
     const _gen = PizZip.prototype.generate;
     PizZip.prototype.generate = function () {
-      if (activo() && !this.__imInyectado && this.file("word/document.xml")) {
+      if ((activo() || (window.EditorVisual && window.EditorVisual.activo)) && !this.__imInyectado && this.file("word/document.xml")) {
         try { inyectar(this); this.__imInyectado = true; }
         catch (e) { console.error("[Imágenes] No se pudieron insertar:", e); try { GF.showError("No se pudieron insertar las imágenes: " + e.message); } catch (_) {} }
+      }
+      if (!this.__orientado && this.file("word/document.xml")) {
+        try { aplicarOrientaciones(this); } catch (e) { console.error("[Orientación] No se pudo aplicar:", e); }
+        this.__orientado = true;
       }
       return _gen.apply(this, arguments);
     };
@@ -358,9 +390,8 @@ if (!GF) {
   /* ─── utilidades para el editor visual ─── */
   // Las mismas «unidades» (un párrafo de Word cada una) que genera convertirHtmlAWordXML a partir de Quill.
   function unidadesTexto() {
-    const q = GF.getQuill();
-    if (!q) return null;
-    const doc = new DOMParser().parseFromString(q.root.innerHTML, "text/html"), units = [];
+    if (!GF.getQuill()) return null;
+    const doc = new DOMParser().parseFromString(GF.getQuill().root.innerHTML, "text/html"), units = [];
     doc.body.childNodes.forEach(b => {
       if (b.nodeType !== 1) return;
       if (b.nodeName === "UL" || b.nodeName === "OL") b.childNodes.forEach(li => { if (li.nodeType === 1 && li.nodeName === "LI") units.push({ el: li, li: true, parent: b }); });
@@ -370,9 +401,8 @@ if (!GF) {
   }
   function aplicarUnidades(doc) {
     const html = doc.body.innerHTML;
-    const q = GF.getQuill();
-    let delta; try { delta = q.clipboard.convert({ html }); } catch (e) { delta = q.clipboard.convert(html); }
-    q.setContents(delta, "user");
+    let delta; try { delta = GF.getQuill().clipboard.convert({ html }); } catch (e) { delta = GF.getQuill().clipboard.convert(html); }
+    GF.getQuill().setContents(delta, "user");
   }
   window.ImagenesDoc = { items: () => items, parrafos: () => parrafos, inyectar, actualizarParrafos, pintar, refrescar, agregar, unidadesTexto, aplicarUnidades, resolver };   // también sirve para depuración
 })();

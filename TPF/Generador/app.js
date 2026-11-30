@@ -7,6 +7,10 @@
  *
  * El módulo de IA (ai-module.js, btn_ai_generate, resetearApiKey) fue
  * removido de esta migración.
+ *
+ * Módulos opcionales que se enganchan por window.GF (ver el final de este archivo):
+ *   equipos.js · competencias.js · ocultar.js · materias.js · imagenes.js ·
+ *   editor-visual.js · pdf.js · teclado.js
  * ─────────────────────────────────────────────────────────
  */
 
@@ -59,7 +63,7 @@ let state = {
 };
 
 const canvas = document.getElementById('dv_renderCanvas');
-const ctx = canvas.getContext('2d');
+let ctx = canvas.getContext('2d');   // «let»: exportPages() lo cambia un instante para dibujar en un canvas aparte
 const viewport = document.getElementById('dv_viewport');
 const canvasHost = document.getElementById('dv_canvasHost');
 const emptyState = document.getElementById('dv_emptyState');
@@ -304,6 +308,7 @@ function parseParaProps(pPrEl){
   }
   const pageBreakBefore = child(pPrEl, 'pageBreakBefore');
   if (pageBreakBefore) p.pageBreakBefore = true;
+  if (child(pPrEl, 'sectPr')) p.sectBreakAfter = true;
   const keepNext = child(pPrEl, 'keepNext');
   if (keepNext) p.keepNext = true;
   return p;
@@ -485,7 +490,7 @@ async function loadDocument(zip){
   const body = child(root, 'body');
   if (!body) throw new Error('No se encontró <w:body> en el documento.');
 
-  const sectPr = child(body, 'sectPr');
+  const sectPr = Array.from(body.getElementsByTagName('w:sectPr')).find(x => x.getAttribute('w:rsidR') === '00D7A001') || child(body, 'sectPr');
   if (sectPr){
     const pgSz = child(sectPr, 'pgSz');
     const pgMar = child(sectPr, 'pgMar');
@@ -521,6 +526,7 @@ async function loadDocument(zip){
   }
 
   state.blocks = parseBodyChildren(body);
+  state.blocks.forEach((b, i) => { if (b && b.sectBreakAfter && state.blocks[i + 1]) state.blocks[i + 1].pageBreakBefore = true; });
 }
 
 async function loadHeadersFooters(zip){
@@ -1183,12 +1189,9 @@ function sumColWidths(colWidths, from, span){
 /* =========================================================================
    7) RENDERIZADO EN CANVAS
    ========================================================================= */
-async function renderAllPages(){
-  const pagesData = state.pages;
-  const zoom = state.zoom;
-
+async function preloadAllImages(){
   const dataUrls = new Set();
-  for (const p of pagesData){
+  for (const p of state.pages){
     for (const op of p.ops){ if (op.op === 'image') dataUrls.add(op.dataUrl); }
     for (const op of p.floatingBehind){ dataUrls.add(op.dataUrl); }
     for (const op of p.floatingFront){ dataUrls.add(op.dataUrl); }
@@ -1202,6 +1205,48 @@ async function renderAllPages(){
     }
   }
   await Promise.all(Array.from(dataUrls).map(preloadImage));
+}
+
+// Encabezado / pie que le corresponden a la página i (y dónde empieza el pie)
+function pageLayers(i){
+  const useFirst = (i === 0) && state.page.titlePg;
+  const headerData = (useFirst && state.headerLayout.first) || state.headerLayout.default;
+  const footerData = (useFirst && state.footerLayout.first) || state.footerLayout.default;
+  let footerTopY = 0;
+  if (footerData) footerTopY = state.page.h - state.page.footerDistPx - footerData.height;
+  return { headerData, footerData, footerTopY };
+}
+
+// Dibuja TODO el contenido de una página (fondo flotante, encabezado, pie, cuerpo y primer plano).
+// Lo comparten la vista en pantalla y la exportación a PDF, para que se vean idénticas.
+function drawPageContent(page, i, offsetY){
+  const { headerData, footerData, footerTopY } = pageLayers(i);
+
+  drawFloatingLayer(sortByRelativeHeight(page.floatingBehind), offsetY);
+
+  if (headerData){
+    drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingBehind), state.page.mL, state.page.headerDistPx, offsetY);
+    drawOpsShifted(headerData.ops, state.page.mL, state.page.headerDistPx, offsetY);
+  }
+
+  if (footerData){
+    drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingBehind), state.page.mL, footerTopY, offsetY);
+    drawOpsShifted(footerData.ops, state.page.mL, footerTopY, offsetY);
+  }
+
+  drawOps(page.ops, offsetY);
+
+  if (headerData) drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingFront), state.page.mL, state.page.headerDistPx, offsetY);
+  if (footerData) drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingFront), state.page.mL, footerTopY, offsetY);
+
+  drawFloatingLayer(sortByRelativeHeight(page.floatingFront), offsetY);
+}
+
+async function renderAllPages(){
+  const pagesData = state.pages;
+  const zoom = state.zoom;
+
+  await preloadAllImages();
 
   const pageW = state.page.w;
   const totalHeight = pagesData.reduce((acc,p) => acc + p.h + PAGE_GAP, 0);
@@ -1218,43 +1263,51 @@ async function renderAllPages(){
   for (let i = 0; i < pagesData.length; i++){
     const page = pagesData[i];
     drawPageSheet(offsetY, pageW, page.h);
-
-    const useFirst = (i === 0) && state.page.titlePg;
-    const headerData = (useFirst && state.headerLayout.first) || state.headerLayout.default;
-    const footerData = (useFirst && state.footerLayout.first) || state.footerLayout.default;
-
-    // FIX: Declare footerTopY here so it exists for the entire page loop
-    let footerTopY = 0; 
-    if (footerData) {
-      footerTopY = state.page.h - state.page.footerDistPx - footerData.height;
-    }
-
-    drawFloatingLayer(sortByRelativeHeight(page.floatingBehind), offsetY);
-    
-    if (headerData){
-      drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingBehind), state.page.mL, state.page.headerDistPx, offsetY);
-      drawOpsShifted(headerData.ops, state.page.mL, state.page.headerDistPx, offsetY);
-    }
-    
-    if (footerData){
-      drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingBehind), state.page.mL, footerTopY, offsetY);
-      drawOpsShifted(footerData.ops, state.page.mL, footerTopY, offsetY);
-    }
-
-    drawOps(page.ops, offsetY);
-
-    if (headerData) drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingFront), state.page.mL, state.page.headerDistPx, offsetY);
-    
-    // footerTopY is now perfectly accessible here!
-    if (footerData) drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingFront), state.page.mL, footerTopY, offsetY);
-    
-    drawFloatingLayer(sortByRelativeHeight(page.floatingFront), offsetY);
-
+    drawPageContent(page, i, offsetY);
     offsetY += page.h + PAGE_GAP;
   }
 
   pageIndicator.textContent = `${pagesData.length} página${pagesData.length===1?'':'s'}`;
   if (typeof window.dvOnRendered === 'function'){ try { window.dvOnRendered(); } catch(e){ console.error(e); } }
+}
+
+/* ── EXPORTACIÓN (PDF): una página a la vez, en su propio canvas y a la resolución pedida ──
+   `scale` = píxeles de salida por píxel de layout (ppp / 96). Por cada página dibuja de forma
+   SÍNCRONA (así el canvas de la pantalla nunca se mezcla) y entrega el canvas + los textos con
+   su posición, para que el PDF pueda llevar una capa de texto seleccionable. */
+function collectPageTexts(page, i){
+  const { headerData, footerData, footerTopY } = pageLayers(i);
+  const out = [];
+  const add = (ops, sx, sy) => ops.forEach(op => {
+    if (op.op !== 'text' || !op.text || !op.text.trim()) return;
+    const st = op.style || {};
+    out.push({ x: op.x + sx, y: op.y + sy, w: op.w || 0, size: st.sizePx || 16, bold: !!st.bold, text: op.text });
+  });
+  add(page.ops, 0, 0);
+  if (headerData) add(headerData.ops, state.page.mL, state.page.headerDistPx);
+  if (footerData) add(footerData.ops, state.page.mL, footerTopY);
+  out.sort((a, b) => (Math.round(a.y / 3) - Math.round(b.y / 3)) || (a.x - b.x));
+  return out;
+}
+async function exportPages(scale, onPage){
+  if (!state.pages.length) throw new Error('No hay un documento renderizado para exportar.');
+  await preloadAllImages();
+  const total = state.pages.length;
+  for (let i = 0; i < total; i++){
+    const page = state.pages[i];
+    const off = document.createElement('canvas');
+    off.width = Math.max(1, Math.round(state.page.w * scale));
+    off.height = Math.max(1, Math.round(page.h * scale));
+    const prev = ctx;
+    try {
+      ctx = off.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, off.width, off.height);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      drawPageContent(page, i, 0);
+    } finally { ctx = prev; }
+    await onPage(off, { w: state.page.w, h: page.h, texts: collectPageTexts(page, i) }, i, total);
+  }
 }
 
 function sortByRelativeHeight(list){
@@ -1415,6 +1468,7 @@ window.DocxViewerEngine = {
   loadBlob: handleFile,
   setStatus: setStatus,
   getCanvas: () => canvas,
+  exportPages: (scale, onPage) => exportPages(scale, onPage),
   getZoom: () => state.zoom,
   setZoom: (z) => applyZoom(z),
   getLayout: () => ({
@@ -1431,6 +1485,8 @@ window.DocxViewerEngine = {
    BASE DE DATOS DE ASIGNATURAS (VACÍA)
 ════════════════════════════════════════ */
 const asignaturasData = {};
+/* Materias "de fábrica" que registra el módulo opcional materias.js (GF.registrarMaterias) */
+const materiasIncluidas = [];
 
 /* ════════════════════════════════════════
    MATERIA PERSONALIZADA Y LOCALSTORAGE
@@ -1450,6 +1506,10 @@ function renderizarSelectorMaterias() {
   select.innerHTML = ''; 
 
   select.add(new Option('— Selecciona una materia —', ''));
+  materiasIncluidas.forEach(m => {
+    select.add(new Option(m.etiqueta || m.clave, m.clave));
+    asignaturasData[m.clave] = m.datos;
+  });
   select.add(new Option('✏️ Formato vacío (ingresar todo manualmente)', '__vacio__'));
 
   try {
@@ -1858,21 +1918,35 @@ function convertirHtmlAWordXML(htmlContenido) {
   let bodyXml = "";
   const bloques = doc.body.childNodes;
   
-  const pPrEstandar = '<w:pPr><w:jc w:val="left"/></w:pPr>';
+  const pPrDe = el => { const m = /ql-align-(center|right|justify)/.exec((el && el.className) || ''); return '<w:pPr><w:jc w:val="' + (m ? (m[1] === 'justify' ? 'both' : m[1]) : 'left') + '"/></w:pPr>'; };
+  const pPrEstandar = pPrDe(null);
+  let numLi = 0, oriActual = 'v';
 
   bloques.forEach(bloque => {
     if (bloque.nodeType === Node.ELEMENT_NODE) {
       if (bloque.nodeName === 'UL' || bloque.nodeName === 'OL') {
+        numLi = 0;
         bloque.childNodes.forEach(li => {
           if (li.nodeType === Node.ELEMENT_NODE && li.nodeName === 'LI') {
-            bodyXml += "<w:p>" + pPrEstandar;
-            bodyXml += '<w:r><w:rPr><w:rFonts w:ascii="Gotham Book" w:hAnsi="Gotham Book" w:cs="Gotham Book"/><w:b/></w:rPr><w:t xml:space="preserve">• </w:t></w:r>';
+            const ord = (li.getAttribute('data-list') || (bloque.nodeName === 'OL' ? 'ordered' : 'bullet')) === 'ordered';
+            if (!ord) numLi = 0;
+            bodyXml += "<w:p>" + pPrDe(li);
+            bodyXml += '<w:r><w:rPr><w:rFonts w:ascii="Gotham Book" w:hAnsi="Gotham Book" w:cs="Gotham Book"/><w:b/></w:rPr><w:t xml:space="preserve">' + (ord ? (++numLi) + '. ' : '• ') + '</w:t></w:r>';
             bodyXml += procesarNodo(li, { bold: false, italic: false, underline: false, size: null });
             bodyXml += "</w:p>";
           }
         });
+      } else if (/^\[\[(nueva-pagina|pagina-horizontal|pagina-vertical)\]\]$/.test((bloque.textContent || '').trim())) {
+        const mk = (bloque.textContent || '').trim();
+        const destino = mk === '[[pagina-horizontal]]' ? 'h' : (mk === '[[pagina-vertical]]' ? 'v' : oriActual);
+        if (destino !== oriActual) {
+          // salto de sección: lo cierra con la orientación actual; aplicarOrientaciones() completa el sectPr real
+          bodyXml += '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:sectPr><w:pgSz w:w="' + (oriActual === 'v' ? '1' : '3') + '" w:h="2"/></w:sectPr></w:pPr></w:p>';
+          oriActual = destino;
+        } else
+        bodyXml += '<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:jc w:val="left"/></w:pPr></w:p>';
       } else {
-        bodyXml += "<w:p>" + pPrEstandar;
+        bodyXml += "<w:p>" + pPrDe(bloque);
         bodyXml += procesarNodo(bloque, { bold: false, italic: false, underline: false, size: null });
         bodyXml += "</w:p>";
       }
@@ -1882,6 +1956,11 @@ function convertirHtmlAWordXML(htmlContenido) {
   return bodyXml;
 }
 
+function hexDe(c) {
+  const h = /^#([0-9a-f]{6})$/i.exec(c); if (h) return h[1].toUpperCase();
+  const r = /rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(c);
+  return r ? [r[1], r[2], r[3]].map(n => (+n).toString(16).padStart(2, '0')).join('').toUpperCase() : null;
+}
 function procesarNodo(nodo, formatoActual ) {
   let xmlResultado = "";
   let formato = { ...formatoActual };
@@ -1889,6 +1968,8 @@ function procesarNodo(nodo, formatoActual ) {
   if (nodo.nodeName === 'STRONG' || nodo.nodeName === 'B') formato.bold = true;
   if (nodo.nodeName === 'EM' || nodo.nodeName === 'I') formato.italic = true;
   if (nodo.nodeName === 'U') formato.underline = true;
+  if (nodo.nodeName === 'S' || nodo.nodeName === 'STRIKE') formato.strike = true;
+  if (nodo.style && nodo.style.color) { const hc = hexDe(nodo.style.color); if (hc) formato.color = hc; }
   if (nodo.nodeName === 'H3') {
     formato.size = "36"; // Tamaño 16pt para el Word
     formato.bold = true; // Forzamos negrita para los subtítulos
@@ -1924,6 +2005,8 @@ function procesarNodo(nodo, formatoActual ) {
     rPr += '<w:rFonts w:ascii="Gotham Book" w:hAnsi="Gotham Book" w:cs="Gotham Book"/>';
     if (formato.bold) rPr += "<w:b/>";
     if (formato.italic) rPr += "<w:i/>";
+    if (formato.strike) rPr += "<w:strike/>";
+    if (formato.color) rPr += `<w:color w:val="${formato.color}"/>`;
     if (formato.underline) rPr += '<w:u w:val="single"/>';
     if (formato.size) rPr += `<w:sz w:val="${formato.size}"/>`; 
     rPr += "</w:rPr>";
@@ -2015,7 +2098,7 @@ async function generarDocumento() {
     if (!opts) throw new Error('Completa el formulario antes de generar el documento.');
     let blob = await procesarDesdeGithub(opts);
 
-    const filename = `${opts.evidencia.replace(/\s+/g,'_')}_${opts.nombre.replace(/\s+/g,'_')}__${opts.materia.replace(/\s+/g,'_')}_C${opts.compNum}.docx`;
+    const filename = `${opts.evidencia.replace(/\s+/g,'_')}_${(opts.nombreArchivo ?? opts.nombre).replace(/\s+/g,'_')}__${opts.materia.replace(/\s+/g,'_')}_C${opts.compFile || opts.compNum}.docx`;
     saveAs(blob, filename);
     showSuccess('✓ Documento generado y descargado: ' + filename);
   } catch(e) {
@@ -2350,16 +2433,16 @@ window.addEventListener('DOMContentLoaded', () => {
 
   quill = new Quill('#editor-container', {
     theme: 'snow',
-    formats: [
-    'header', 
-    'bold', 'italic', 'underline', 
-    'list', 'bullet'
-    ],
+    formats: ['header','bold','italic','underline','strike','size','color','align','list','bullet'],
     modules: {
       toolbar: [
         [{ 'header': [1, 2, 3, false] }],
         [{ 'size': ['small', false, 'large', 'huge'] }],
-        ['bold', 'italic', 'underline', 'strike']
+        ['bold', 'italic', 'underline', 'strike'],
+        [{ 'list': 'ordered' }, { 'list': 'bullet' }],
+        [{ 'align': [] }],
+        [{ 'color': [] }],
+        ['clean']
       ]
     }
   });
@@ -2367,6 +2450,20 @@ window.addEventListener('DOMContentLoaded', () => {
   quill.on('text-change', () => {
     scheduleDocxPreview();
   });
+
+  // El salto de página se guarda como [[nueva-pagina]], pero aquí se muestra como una línea con etiqueta
+  let marcando = false;
+  const marcarSaltos = () => {
+    if (marcando) return; marcando = true;
+    quill.root.querySelectorAll('p').forEach(p => {
+      const t = { '[[nueva-pagina]]': 'n', '[[pagina-horizontal]]': 'h', '[[pagina-vertical]]': 'v' }[p.textContent.trim()];
+      if (t) { if (p.getAttribute('data-pb') !== t) p.setAttribute('data-pb', t); }
+      else if (p.hasAttribute('data-pb')) p.removeAttribute('data-pb');
+    });
+    marcando = false;
+  };
+  quill.on('text-change', marcarSaltos);
+  marcarSaltos();
 
   el('insertar_texto_adicional').addEventListener('change', function() {
     el('editor_wrapper').style.display = this.checked ? 'block' : 'none';
@@ -2418,7 +2515,9 @@ const GF_SLOTS = {
   aplicarSustitucionesXML:   [() => aplicarSustitucionesXML,   f => { aplicarSustitucionesXML = f; }],
   insertarTextoEnXML:        [() => insertarTextoEnXML,        f => { insertarTextoEnXML = f; }],
   updateStepper:             [() => updateStepper,             f => { updateStepper = f; }],
-  showSuccess:               [() => showSuccess,               f => { showSuccess = f; }]
+  showSuccess:               [() => showSuccess,               f => { showSuccess = f; }],
+  selectComp:                [() => selectComp,                f => { selectComp = f; }],
+  filtrarCompetencias:       [() => filtrarCompetencias,       f => { filtrarCompetencias = f; }]
 };
 window.GF = {
   ready: false,
@@ -2437,5 +2536,19 @@ window.GF = {
   generarPreviewEnVivo: () => generarPreviewEnVivo(),
   scheduleDocxPreview: () => scheduleDocxPreview(),
   updateStepper: () => updateStepper(),
-  convertirHtmlAWordXML: (h) => convertirHtmlAWordXML(h)
+  convertirHtmlAWordXML: (h) => convertirHtmlAWordXML(h),
+
+  /* — añadidos para los módulos competencias.js, ocultar.js, pdf.js, teclado.js y materias.js — */
+  showLoading: (m) => showLoading(m),
+  validar: () => validar(),
+  recopilarDatosFormulario: () => recopilarDatosFormulario(),
+  procesarDesdeGithub: (o) => procesarDesdeGithub(o),
+  getSelectedComp: () => selectedComp,
+  setSelectedComp: (n) => { selectedComp = n; },
+  getAsignaturasData: () => asignaturasData,
+  registrarMaterias(lista) {
+    (lista || []).forEach(m => { if (!materiasIncluidas.some(x => x.clave === m.clave)) materiasIncluidas.push(m); });
+    renderizarSelectorMaterias();
+  },
+  xml: { extraerTexto, extraerCeldas, extraerParrafos, reconstruirCelda, crearParrafoTexto }
 };

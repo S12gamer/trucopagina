@@ -1,16 +1,17 @@
 /**
  * editor-visual.js
  * ─────────────────────────────────────────────────────────
- * «Editor visual»: muestra TODAS las páginas del documento (con el marco de la
- * plantilla) en pantalla completa; el texto adicional se edita con un clic y las
- * imágenes se seleccionan, se arrastran entre párrafos y cambian de alineación /
- * tamaño. Se apoya en el motor de vista previa (DocxViewerEngine) y en imagenes.js.
+* «Editor visual»: muestra TODAS las páginas del documento (con el marco de la
+ * plantilla) en pantalla completa; el texto adicional se edita con un clic (estilos,
+ * títulos, listas, colores, deshacer/rehacer y saltos de página vertical/horizontal) y las
+ * imágenes se seleccionan, se arrastran entre párrafos y cambian de alineación / tamaño.
+ * Se apoya en el motor de vista previa (DocxViewerEngine) y en imagenes.js.
  * Depende de window.GF (puente al final de app.js).
  * ─────────────────────────────────────────────────────────
  */
 const GF = window.GF;
 if (!GF) {
-  console.error("[editor-visual.js] No se encontró window.GF: app.js no terminó de cargar. Revisa la pestaña Red/Consola; casi siempre es un archivo que falta o no se subió (index.html, app.js, pwa.js, equipos.js, imagenes.js, editor-visual.js, styles.css, sw.js, manifest.webmanifest).");
+  console.error("[editor-visual.js] No se encontró window.GF: app.js no terminó de cargar. Revisa la pestaña Red/Consola; casi siempre es un archivo que falta o no se subió (index.html, app.js, pwa.js, equipos.js, imagenes.js, editor-visual.js).");
 } else (function () {
   "use strict";
   const $ = id => document.getElementById(id);
@@ -21,6 +22,11 @@ if (!GF) {
   let layout = null, sel = null, editing = null, drag = null, resize = null;
   let fitPendiente = false, zoomPrev = 1, panelAbierto = false, pendingEdit = null, tBusy = null;
   let hostCanvas = null, nextSib = null;
+  let saltoSel = null; const SENT = "[[nueva-pagina]]";
+  const MARCAS = { n: SENT, v: "[[pagina-vertical]]", h: "[[pagina-horizontal]]" };
+  const tipoMarca = el => Object.keys(MARCAS).find(x => MARCAS[x] === el.textContent.trim()) || null;
+  const esMarca = el => !!tipoMarca(el);
+  const COLORES = ["#000000", "#923A28", "#C8893A", "#1B7A6E", "#2A6545", "#5B3E8F", "#1D4ED8"];
 
   /* ─── estructura ─── */
   const ov = document.createElement("div");
@@ -28,8 +34,9 @@ if (!GF) {
   ov.innerHTML = `
     <div class="ve-bar">
       <strong>✎ Editor visual</strong>
-      <span class="ve-sub">Haz clic en un texto para editarlo · arrastra una imagen y suéltala entre dos párrafos · el lado donde la sueltes define su alineación</span>
+      <span class="ve-sub">Haz clic en un texto para editarlo, darle estilo o crear páginas · arrastra las imágenes entre párrafos</span>
       <span class="ve-state" id="ve_state"></span>
+      <button type="button" id="ve_undo" title="Deshacer">↶</button><button type="button" id="ve_redo" title="Rehacer">↷</button>
       <button type="button" id="ve_zout" title="Alejar">−</button><span class="ve-zl" id="ve_zl">100%</span><button type="button" id="ve_zin" title="Acercar">+</button>
       <button type="button" id="ve_fit">Ajustar</button>
       <button type="button" class="ve-done" id="ve_close">Listo</button>
@@ -80,6 +87,8 @@ if (!GF) {
     if (panelAbierto) { panelAbierto = false; GF.toggleVistaPrvia(); } else GF.generarPreviewEnVivo();   // regenera sin marcadores
   }
   $("ve_close").addEventListener("click", cerrar);
+  $("ve_undo").addEventListener("click", () => { cerrarEdicion(false); try { GF.getQuill().history.undo(); ocupado(); } catch (e) {} });
+  $("ve_redo").addEventListener("click", () => { cerrarEdicion(false); try { GF.getQuill().history.redo(); ocupado(); } catch (e) {} });
   $("ve_zin").addEventListener("click", () => layout && DocxViewerEngine.setZoom(layout.zoom + 0.1));
   $("ve_zout").addEventListener("click", () => layout && DocxViewerEngine.setZoom(layout.zoom - 0.1));
   $("ve_fit").addEventListener("click", () => { fitPendiente = true; if (layout) DocxViewerEngine.setZoom(layout.zoom + 0.0001); });
@@ -112,7 +121,7 @@ if (!GF) {
     $("ve_msg").style.display = "none";
     $("ve_zl").textContent = Math.round(L.zoom * 100) + "%";
     clearTimeout(tBusy); layer.classList.remove("busy"); estado("✓ Actualizado");
-    construirCapa();
+    construirCapa(); marcarKb();
     if (!side.contains(document.activeElement)) inspector();
     if (pendingEdit != null) { const k = pendingEdit; pendingEdit = null; empezarEdicion(k, null, true); }
     if (sel != null) { const h = layer.querySelector('.ve-img[data-uid="' + sel + '"]'); if (h && !drag) h.scrollIntoView({ block: "nearest", inline: "nearest" }); }
@@ -132,11 +141,12 @@ if (!GF) {
     const guardado = editing && editing.box ? editing.box : null;
     if (guardado) guardado.remove();
     layer.innerHTML = "";
-    const g = geo();
+    const g = geo(), U0 = IM().unidadesTexto();
     rectsDe("txt").forEach(r => {
       const d = document.createElement("div");
-      d.className = "ve-hit ve-txt"; d.dataset.k = r.n;
-      d.style.cssText = `left:${g.X(g.cL) - 4}px; top:${g.Y(r.page, r.y0) - 2}px; width:${g.X(g.cW) + 8}px; height:${(r.y1 - r.y0) * g.z + 4}px;`;
+      const tm = U0 && U0.units[r.n] ? tipoMarca(U0.units[r.n].el) : null, pb = !!tm;
+      d.className = "ve-hit ve-txt" + (pb ? " ve-pb" + (tm !== "n" ? " ve-pb-" + tm : "") : ""); d.dataset.k = r.n;
+      d.style.cssText = (pb ? "min-height:24px;" : "") + `left:${g.X(g.cL) - 4}px; top:${g.Y(r.page, r.y0) - 2}px; width:${g.X(g.cW) + 8}px; height:${(r.y1 - r.y0) * g.z + 4}px;`;
       layer.appendChild(d);
     });
     rectsDe("cap").forEach(r => {
@@ -163,7 +173,7 @@ if (!GF) {
   /* ─── selección ─── */
   function seleccionar(uid) {
     if (sel === uid) return;
-    sel = uid;
+    sel = uid; saltoSel = null;
     layer.querySelectorAll(".ve-img").forEach(el => {
       const on = +el.dataset.uid === uid;
       el.classList.toggle("sel", on);
@@ -195,7 +205,7 @@ if (!GF) {
       }
       return;
     }
-    if (t === layer) { cerrarEdicion(true); if (sel != null) { sel = null; layer.querySelectorAll(".ve-img").forEach(el => { el.classList.remove("sel"); const x = el.querySelector(".ve-handle"); if (x) x.remove(); }); inspector(); } }
+    if (t === layer) { cerrarEdicion(true); if (saltoSel != null) { saltoSel = null; inspector(); } if (sel != null) { sel = null; layer.querySelectorAll(".ve-img").forEach(el => { el.classList.remove("sel"); const x = el.querySelector(".ve-handle"); if (x) x.remove(); }); inspector(); } }
   });
   layer.addEventListener("click", e => {
     const h = e.target.closest(".ve-txt");
@@ -307,6 +317,9 @@ if (!GF) {
         if (/font-weight:\s*(bold|[6-9]00)/i.test(st)) inner = "<strong>" + inner + "</strong>";
         if (/font-style:\s*italic/i.test(st)) inner = "<em>" + inner + "</em>";
         if (/text-decoration[^;]*underline/i.test(st)) inner = "<u>" + inner + "</u>";
+        if (/text-decoration[^;]*line-through/i.test(st)) inner = "<s>" + inner + "</s>";
+        const col = /(?:^|;)\s*color:\s*(#[0-9a-f]{3,6}|rgb\([\d,\s]+\))/i.exec(st);
+        if (col) inner = '<span style="color:' + col[1] + '">' + inner + "</span>";
         out += sz ? '<span class="' + sz + '">' + inner + "</span>" : inner;
       } else if (t === "DIV" || t === "P") out += (out && !/<br>$/.test(out) ? "<br>" : "") + saneado(n);
       else out += saneado(n);
@@ -319,6 +332,8 @@ if (!GF) {
     cerrarEdicion(true);
     const U = IM().unidadesTexto(); if (!U || !U.units[k]) return;
     const u = U.units[k];
+    if (esMarca(u.el)) { saltoSel = k; sel = null; inspector(); return; }
+    saltoSel = null;
     const r = rectsDe("txt").filter(x => x.n === k).sort((a, b) => a.page - b.page || a.y0 - b.y0)[0];
     if (!r) return;
     const g = geo();
@@ -392,6 +407,89 @@ if (!GF) {
     IM().aplicarUnidades(U.doc); ocupado();
   }
 
+  /* ─── herramientas de estilo, estructura y páginas ─── */
+  const interior = el => { const c = el.cloneNode(true); c.querySelectorAll(".ql-ui").forEach(x => x.remove()); return c.innerHTML; };
+  function listaUnidades(d) {
+    const l = [];
+    d.body.childNodes.forEach(b => { if (b.nodeType !== 1) return; if (/^[UO]L$/.test(b.nodeName)) b.childNodes.forEach(li => { if (li.nodeType === 1) l.push(li); }); else l.push(b); });
+    return l;
+  }
+  function mutar(k, fn) {
+    cerrarEdicion(true);
+    const U = IM().unidadesTexto(); if (!U || !U.units[k]) return;
+    const foco = fn(U.units[k], U.doc);
+    if (foco) { const i = listaUnidades(U.doc).indexOf(foco); if (i >= 0) pendingEdit = i; }
+    IM().aplicarUnidades(U.doc); ocupado();
+  }
+  function aParrafo(u, d) {
+    if (!u.li) return u.el;
+    const li = u.el, lista = u.parent, tras = [];
+    for (let s = li.nextElementSibling; s; s = s.nextElementSibling) tras.push(s);
+    const p = d.createElement("p"); p.innerHTML = interior(li); lista.after(p);
+    if (tras.length) { const l2 = lista.cloneNode(false); tras.forEach(x => l2.appendChild(x)); p.after(l2); }
+    li.remove(); if (!lista.querySelector("li")) lista.remove();
+    return p;
+  }
+  function cambiarTipo(u, d, t) {
+    const al = (/ql-align-\w+/.exec(u.el.className) || [""])[0];
+    const p = aParrafo(u, d), html = interior(p);
+    if (t === "ul" || t === "ol") {
+      const li = d.createElement("li"); li.setAttribute("data-list", t === "ul" ? "bullet" : "ordered"); li.innerHTML = html; if (al) li.classList.add(al);
+      const l = d.createElement("ol"); l.appendChild(li); p.replaceWith(l); return li;
+    }
+    const n = d.createElement(t); n.innerHTML = html; if (al) n.classList.add(al); p.replaceWith(n); return n;
+  }
+  function saltoDebajo(u, d, txt) {
+    const s = d.createElement("p"); s.textContent = txt || SENT; (u.li ? u.parent : u.el).after(s);
+    return s;
+  }
+  function agregarFinal(tipo) {
+    cerrarEdicion(true);
+    const cb = $("insertar_texto_adicional"); if (!cb.checked) { cb.checked = true; cb.dispatchEvent(new Event("change")); }
+    const U = IM().unidadesTexto(); if (!U) return;
+    const d = U.doc, b = d.body, mk = (tag, txt) => { const e = d.createElement(tag); e.textContent = txt; return e; };
+    if (!b.textContent.trim()) b.innerHTML = "";
+    let foco;
+    if (tipo === "pagina" || tipo === "paginah") foco = b.appendChild(mk("p", tipo === "paginah" ? MARCAS.h : SENT));
+    else if (tipo === "titulo") foco = b.appendChild(mk("h2", "Nuevo título"));
+    else { const l = d.createElement("ol"), li = mk("li", "Elemento de la lista"); li.setAttribute("data-list", "bullet"); l.appendChild(li); b.appendChild(l); foco = li; }
+    pendingEdit = listaUnidades(d).indexOf(foco);
+    IM().aplicarUnidades(d); ocupado();
+  }
+  function herr(k) {
+    const U = IM().unidadesTexto(), u = U && U.units[k]; if (!u) return "";
+    const tag = u.li ? (u.el.getAttribute("data-list") === "ordered" || (!u.el.getAttribute("data-list") && u.parent.nodeName === "OL") ? "ol" : "ul") : u.el.nodeName.toLowerCase();
+    const al = (/ql-align-(center|right|justify)/.exec(u.el.className) || [0, "left"])[1];
+    const b = (att, val, cur, txt) => `<button type="button" data-${att}="${val}" class="${cur === val ? "on" : ""}">${txt}</button>`;
+    return `<label>Estilo del párrafo</label>
+      <div class="ve-grid" id="vh_tipo">${b("t", "p", tag, "Texto")}${b("t", "h1", tag, "Título 1")}${b("t", "h2", tag, "Título 2")}${b("t", "h3", tag, "Título 3")}${b("t", "ul", tag, "• Lista")}${b("t", "ol", tag, "1. Lista")}</div>
+      <label>Alineación</label>
+      <div class="ve-grid" id="vh_al">${b("a", "left", al, "Izq.")}${b("a", "center", al, "Centro")}${b("a", "right", al, "Der.")}${b("a", "justify", al, "Justif.")}</div>
+      <label>Color del texto seleccionado</label>
+      <div class="ve-sw" id="vh_col">${COLORES.map(c => `<button type="button" data-col="${c}" style="background:${c}" title="${c}"></button>`).join("")}</div>
+      <label>Organizar</label>
+      <div class="ve-row"><button type="button" id="vh_up">↑ Subir</button><button type="button" id="vh_dn">↓ Bajar</button><button type="button" id="vh_dup">Duplicar</button></div>
+      <button type="button" class="ve-btn" id="vh_pg">⤓ Empezar página nueva debajo</button>
+      <button type="button" class="ve-btn" id="vh_pgh">⤓ Empezar página horizontal debajo</button>`;
+  }
+  function enlazarHerr(k) {
+    side.querySelectorAll("#vh_tipo button").forEach(b => b.addEventListener("click", () => mutar(k, (u, d) => cambiarTipo(u, d, b.dataset.t))));
+    side.querySelectorAll("#vh_al button").forEach(b => b.addEventListener("click", () => mutar(k, u => {
+      u.el.className = u.el.className.replace(/\bql-align-\w+\b/g, "").trim();
+      if (b.dataset.a !== "left") u.el.classList.add("ql-align-" + b.dataset.a);
+      return u.el;
+    })));
+    side.querySelectorAll("#vh_col button").forEach(b => b.addEventListener("click", () => {
+      document.execCommand("styleWithCSS", false, true); document.execCommand("foreColor", false, b.dataset.col); document.execCommand("styleWithCSS", false, false);
+    }));
+    const mover = d => mutar(k, u => { const s = d < 0 ? u.el.previousElementSibling : u.el.nextElementSibling; if (!s) return null; if (d < 0) s.before(u.el); else s.after(u.el); return u.el; });
+    $("vh_up").addEventListener("click", () => mover(-1));
+    $("vh_dn").addEventListener("click", () => mover(1));
+    $("vh_dup").addEventListener("click", () => mutar(k, u => { const c = u.el.cloneNode(true); u.el.after(c); return c; }));
+    $("vh_pg").addEventListener("click", () => mutar(k, (u, d) => saltoDebajo(u, d)));
+    $("vh_pgh").addEventListener("click", () => mutar(k, (u, d) => saltoDebajo(u, d, MARCAS.h)));
+  }
+
   /* ─── ubicación de imágenes ─── */
   function fijarUbicacion(it, v) {
     if (v === "fin") it.after = null;
@@ -408,6 +506,20 @@ if (!GF) {
   /* ─── panel lateral ─── */
   function inspector() {
     const it = sel != null ? itemDe(sel) : null;
+    if (saltoSel != null && !editing) {
+      const Us = IM().unidadesTexto(), tm = Us && Us.units[saltoSel] ? tipoMarca(Us.units[saltoSel].el) : "n";
+      side.innerHTML = `<h4>Página nueva</h4>
+        <p class="ve-hint">Esta hoja empieza en blanco; lo que agregues debajo de la marca aparecerá en ella.</p>
+        <label>Orientación</label>
+        <div class="ve-grid" id="vs_or" style="grid-template-columns:repeat(3,1fr)"><button type="button" data-o="n" class="${tm === "n" ? "on" : ""}">Igual</button><button type="button" data-o="v" class="${tm === "v" ? "on" : ""}">Vertical</button><button type="button" data-o="h" class="${tm === "h" ? "on" : ""}">Horizontal</button></div>
+        <p class="ve-hint">La orientación se aplica al Word descargado; esta vista previa siempre se dibuja vertical.</p>
+        <button type="button" class="ve-btn" id="vs_add">＋ Agregar párrafo debajo</button>
+        <button type="button" class="ve-btn danger" id="vs_del">🗑 Quitar el salto de página</button>`;
+      side.querySelectorAll("#vs_or button").forEach(b => b.addEventListener("click", () => mutar(saltoSel, u => { u.el.textContent = MARCAS[b.dataset.o]; })));
+      $("vs_add").addEventListener("click", () => { const k = saltoSel; saltoSel = null; mutar(k, (u, d) => { const p = d.createElement("p"); p.textContent = "Nuevo párrafo"; u.el.after(p); return p; }); });
+      $("vs_del").addEventListener("click", () => { const k = saltoSel; saltoSel = null; mutar(k, u => { u.el.remove(); }); });
+      return;
+    }
     if (editing) {
       const ps = IM().parrafos(), p = ps.find(x => x.idx === editing.k);
       side.innerHTML = `
@@ -416,7 +528,9 @@ if (!GF) {
           <button type="button" data-c="bold" title="Negrita (Ctrl+B)"><b>B</b></button>
           <button type="button" data-c="italic" title="Cursiva (Ctrl+I)"><i>I</i></button>
           <button type="button" data-c="underline" title="Subrayado (Ctrl+U)"><u>U</u></button>
+          <button type="button" data-c="strikeThrough" title="Tachado"><s>S</s></button>
         </div>
+        ${herr(editing.k)}
         <button type="button" class="ve-btn" id="vt_add">＋ Agregar párrafo debajo</button>
         <button type="button" class="ve-btn danger" id="vt_del">🗑 Quitar este párrafo</button>
         <button type="button" class="ve-btn primary" id="vt_ok">Listo</button>
@@ -427,6 +541,7 @@ if (!GF) {
       $("vt_add").addEventListener("click", () => agregarParrafo(k));
       $("vt_del").addEventListener("click", () => quitarParrafo(k));
       $("vt_ok").addEventListener("click", () => cerrarEdicion(true));
+      enlazarHerr(k);
       return;
     }
     if (it) {
@@ -471,10 +586,21 @@ if (!GF) {
         <li><b>Imágenes:</b> haz clic para seleccionarlas; arrástralas entre párrafos o a la izquierda / derecha de la hoja.</li>
         <li>El marco, encabezado y pie de la plantilla se muestran en todas las páginas, pero no se editan aquí.</li>
       </ul>
+      ${layout ? `<label>Páginas (${layout.pages.length})</label><div class="ve-pages" id="vd_pgs">${layout.pages.map((_, i) => `<button type="button" data-pg="${i}">${i + 1}</button>`).join("")}</div>` : ""}
+      <label>Agregar</label>
+      <button type="button" class="ve-btn primary" id="vd_pag">＋ Nueva página</button>
+      <button type="button" class="ve-btn" id="vd_pagh">＋ Nueva página horizontal</button>
+      <button type="button" class="ve-btn" id="vd_tit">＋ Título</button>
+      <button type="button" class="ve-btn" id="vd_lst">＋ Lista</button>
       <button type="button" class="ve-btn" id="vd_img">＋ Agregar imagen</button>
       <button type="button" class="ve-btn" id="vd_txt">＋ ${hayTexto ? "Agregar párrafo al final" : "Agregar texto adicional"}</button>`;
     $("vd_img").addEventListener("click", () => $("ve_file").click());
     $("vd_txt").addEventListener("click", () => agregarParrafo(null));
+    $("vd_pag").addEventListener("click", () => agregarFinal("pagina"));
+    $("vd_pagh").addEventListener("click", () => agregarFinal("paginah"));
+    $("vd_tit").addEventListener("click", () => agregarFinal("titulo"));
+    $("vd_lst").addEventListener("click", () => agregarFinal("lista"));
+    side.querySelectorAll("#vd_pgs button").forEach(b => b.addEventListener("click", () => { const g = geo(); scroll.scrollTo({ top: stage.offsetTop + g.Y(+b.dataset.pg, 0) - 12, behavior: "smooth" }); }));
   }
   function quitarImagen(it) {
     const arr = IM().items(), i = arr.indexOf(it); if (i < 0) return;
@@ -498,6 +624,47 @@ if (!GF) {
     else if (e.key === "ArrowDown") { e.preventDefault(); pasoUbicacion(it, 1); }
   });
   window.addEventListener("resize", () => { if (E.activo && layout) { fitPendiente = true; DocxViewerEngine.setZoom(layout.zoom + 0.0001); } });
+
+  /* ─── navegación por teclado (sin mouse) ─── */
+  let kbIdx = null;
+  const itemsNav = () => [...layer.querySelectorAll(".ve-hit.ve-txt, .ve-hit.ve-img")]
+    .sort((a, b) => parseFloat(a.style.top) - parseFloat(b.style.top) || parseFloat(a.style.left) - parseFloat(b.style.left));
+  function marcarKb() {
+    layer.querySelectorAll(".ve-kb").forEach(x => x.classList.remove("ve-kb"));
+    if (kbIdx == null) return;
+    const L = itemsNav(), h = L[Math.min(kbIdx, L.length - 1)];
+    if (h) h.classList.add("ve-kb");
+  }
+  function navegar(d) {
+    if (!E.activo || !layout) return;
+    cerrarEdicion(true);
+    const L = itemsNav(); if (!L.length) return;
+    let i = kbIdx;
+    if (i == null && sel != null) i = L.findIndex(x => x.classList.contains("ve-img") && +x.dataset.uid === sel);
+    if (i == null || i < 0) i = d > 0 ? 0 : L.length - 1; else i = (i + d + L.length) % L.length;
+    kbIdx = i;
+    const h = L[i];
+    if (h.classList.contains("ve-img")) seleccionar(+h.dataset.uid);
+    else if (sel != null) {
+      sel = null;
+      layer.querySelectorAll(".ve-img").forEach(el => { el.classList.remove("sel"); const x = el.querySelector(".ve-handle"); if (x) x.remove(); });
+      inspector();
+    }
+    marcarKb();
+    h.scrollIntoView({ block: "center", inline: "nearest" });
+    estado(h.classList.contains("ve-img") ? "Imagen seleccionada (↑↓ mover · Supr quitar)" : "Texto marcado · Enter para editar");
+  }
+  function editarKb() {
+    if (!E.activo || kbIdx == null) return;
+    const h = itemsNav()[kbIdx];
+    if (h && h.classList.contains("ve-txt")) empezarEdicion(+h.dataset.k, null, true);
+  }
+  E.nav = navegar; E.editar = editarKb;
+  E.zoom = d => layout && DocxViewerEngine.setZoom(layout.zoom + d);
+  E.ajustar = () => $("ve_fit").click();
+  E.deshacer = () => $("ve_undo").click();
+  E.rehacer = () => $("ve_redo").click();
+  E.estado = () => ({ sel, editing: !!editing, salto: saltoSel });
 
   E.abrir = abrir; E.cerrar = cerrar;
 })();

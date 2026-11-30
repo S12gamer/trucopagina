@@ -1,77 +1,116 @@
 /**
  * sw.js
  * ─────────────────────────────────────────────────────────
- * Service Worker de la app. Objetivo: que TODO — abrir la app,
- * ver el formulario, generar y descargar el .docx — funcione
- * sin conexión después de la primera visita.
+ * Service Worker ÚNICO de la PWA. Lo comparten las dos páginas:
+ *   - index.html       (genformevs · Generador de Formatos)
+ *   - genportevs.html  (Generador de Portafolios)
  *
- * Para lograrlo hay que precachear no solo el "app shell"
- * (HTML/CSS/JS/manifest) sino también:
- *   - las librerías por CDN (Quill, FileSaver, PizZip, JSZip)
- *   - la plantilla .docx que la app descarga de GitHub en
- *     tiempo de ejecución (sin esto, generar offline fallaría
- *     aunque el resto de la app cargara bien)
+ * Objetivo: que ambas funcionen SIN CONEXIÓN con solo haberlas
+ * abierto una vez en línea, sin necesidad de instalar la app.
+ * Al abrir cualquiera de las dos páginas se registra este SW,
+ * y en su instalación se precachea TODO (las dos páginas, sus
+ * scripts, librerías, fuentes, plantillas y el CDN de Quill).
  * ─────────────────────────────────────────────────────────
  */
 
 // Sube este número cada vez que cambies archivos precacheados
 // para forzar que los usuarios reciban la versión nueva.
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v4';
 const CACHE_NAME = `reportes-app-${CACHE_VERSION}`;
 
+/* ── Archivos propios (mismo origen) ── */
 const APP_SHELL = [
   './',
+  // genformevs
   './index.html',
   './styles.css',
   './app.js',
   './pwa.js',
   './equipos.js',
+  './materias.js',
+  './competencias.js',
+  './ocultar.js',
   './imagenes.js',
   './editor-visual.js',
+  './pdf.js',
+  './teclado.js',
+  // genportevs
+  './genportevs.html',
+  './plantilla.js',
+  // PWA
   './manifest.webmanifest',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/icon-maskable-512.png',
+  './icons/apple-touch-icon.png',
+  // librerías locales (compartidas)
+  './libs/FileSaver.min.js',
+  './libs/jszip.min.js',
+  './libs/pizzip.min.js',
+  './libs/pdf-lib.min.js',
+  './libs/pdf.min.js',
+  './libs/pdf.worker.min.js',
+  './libs/heic2any.min.js',
+  // fuentes locales
+  './fonts/fonts.css',
+  './fonts/dm-mono-latin-400-normal.woff2',
+  './fonts/dm-mono-latin-500-normal.woff2',
+  './fonts/dm-sans-latin-300-normal.woff2',
+  './fonts/dm-sans-latin-400-normal.woff2',
+  './fonts/dm-sans-latin-500-normal.woff2',
+  './fonts/dm-sans-latin-600-normal.woff2',
+  './fonts/dm-sans-latin-700-normal.woff2',
+  './fonts/playfair-display-latin-400-italic.woff2',
+  './fonts/playfair-display-latin-400-normal.woff2',
+  './fonts/playfair-display-latin-700-normal.woff2',
+  './fonts/playfair-display-latin-900-normal.woff2',
 ];
 
+/* ── CDN que aún usa genformevs (Quill). Cross-origin sin CORS → 'no-cors' ── */
 const CDN_ASSETS = [
-  'https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,700;0,900;1,400&family=DM+Sans:opsz,wght@9..40,300;9..40,400;9..40,500;9..40,600;9..40,700&family=DM+Mono:wght@400;500&display=swap',
   'https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.snow.css',
   'https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.js',
-  'https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js',
-  'https://unpkg.com/pizzip@3.1.4/dist/pizzip.min.js',
-  'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
 ];
 
-// La plantilla real que descarga generarDocumento()/la vista previa.
-// Si en tu app.js agregas más materias con su propio archivo en
-// githubUrls, añade también esas URLs aquí para que también queden
-// disponibles offline.
+/* ── Plantilla .docx de genformevs (descargada de GitHub en tiempo de ejecución) ──
+   Si en app.js agregas más materias en githubUrls, añade aquí su URL. */
 const TEMPLATE_ASSETS = [
   'https://raw.githubusercontent.com/s12gamer/gxdasnz/main/Formato%20vacio%20form2.docx',
 ];
 
 const PRECACHE_URLS = [...APP_SHELL, ...CDN_ASSETS, ...TEMPLATE_ASSETS];
 
-/* ── INSTALL: precachea todo lo de arriba ── */
+/* Orígenes externos cuyas respuestas sí se guardan en caché al vuelo.
+   Cualquier otro (p. ej. Firebase de rastreo) pasa directo a la red. */
+const CACHEABLE_HOSTS = [
+  'cdn.jsdelivr.net',
+  'cdnjs.cloudflare.com',
+  'unpkg.com',
+  'raw.githubusercontent.com',
+  'fonts.googleapis.com',
+  'fonts.gstatic.com',
+];
+
+// Si la red tarda más que esto y hay copia en caché, se abre la copia.
+const NAV_TIMEOUT_MS = 3500;
+
+/* ── INSTALL: precachea todo ── */
 self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
 
-      // cache.addAll() es "todo o nada": si UN solo recurso falla
-      // (ej. un ícono que todavía no subiste), se cae el precache
-      // completo. Por eso cacheamos uno por uno y solo avisamos en
-      // consola si alguno falla, sin tumbar la instalación.
+      // Se cachea uno por uno: si UN recurso falla no se cae todo el precache.
       await Promise.allSettled(
         PRECACHE_URLS.map(async (url) => {
           try {
-            // mode:'no-cors' para los recursos cross-origin que no
-            // mandan cabeceras CORS (CDN de scripts/estilos). Para
-            // la plantilla de GitHub y los archivos propios, el modo
-            // por defecto ('cors'/'same-origin') funciona porque
-            // raw.githubusercontent.com sí manda Access-Control-Allow-Origin.
-            const isCrossOriginCDN = CDN_ASSETS.includes(url);
-            const req = isCrossOriginCDN ? new Request(url, { mode: 'no-cors' }) : url;
+            const isCDN = CDN_ASSETS.includes(url);
+            const req = isCDN
+              ? new Request(url, { mode: 'no-cors' })
+              : new Request(url, { cache: 'reload' }); // evita copias viejas del caché HTTP
             const res = await fetch(req);
-            await cache.put(url, res);
+            if (res.ok || res.type === 'opaque') await cache.put(url, res);
+            else console.warn('[SW] Respuesta no válida al precachear:', url, res.status);
           } catch (err) {
             console.warn('[SW] No se pudo precachear:', url, err);
           }
@@ -93,7 +132,7 @@ self.addEventListener('activate', (event) => {
           .filter((name) => name.startsWith('reportes-app-') && name !== CACHE_NAME)
           .map((name) => caches.delete(name))
       );
-      self.clients.claim();
+      await self.clients.claim();
     })()
   );
 });
@@ -101,35 +140,69 @@ self.addEventListener('activate', (event) => {
 /* ── FETCH ── */
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-
-  // Solo interceptamos GET; todo lo demás (si alguna vez hay POST a
-  // un backend propio, por ejemplo) pasa directo a la red.
   if (request.method !== 'GET') return;
 
-  // Navegación (abrir/recargar index.html): network-first, con
-  // fallback al cache para que la app siga abriendo sin conexión.
+  const url = new URL(request.url);
+  const mismoOrigen = url.origin === self.location.origin;
+
+  // Navegación (abrir/recargar cualquiera de las dos páginas)
   if (request.mode === 'navigate') {
-    event.respondWith(networkFirst(request));
+    if (mismoOrigen) event.respondWith(navegar(event));
     return;
   }
 
-  // Todo lo demás (CSS/JS propios, CDN, la plantilla .docx, fuentes):
-  // cache-first + actualización en segundo plano (stale-while-revalidate).
-  // Esto es lo que hace posible generar el documento estando offline:
-  // si ya se descargó una vez la plantilla, sale del cache al instante.
-  event.respondWith(staleWhileRevalidate(event));
+  // Recursos: solo los propios y los de CDN conocidos
+  if (mismoOrigen || CACHEABLE_HOSTS.includes(url.hostname)) {
+    event.respondWith(staleWhileRevalidate(event));
+  }
 });
 
-async function networkFirst(request) {
-  try {
-    const fresh = await fetch(request);
-    const cache = await caches.open(CACHE_NAME);
-    cache.put(request, fresh.clone());
-    return fresh;
-  } catch (err) {
-    const cached = await caches.match(request);
-    return cached || caches.match('./index.html');
+/* Clave de caché de una página: sin ?query ni #hash (p. ej. index.html?tr=123
+   debe abrir la copia de index.html). */
+function claveDePagina(request) {
+  const u = new URL(request.url);
+  u.search = '';
+  u.hash = '';
+  return u.href;
+}
+
+async function navegar(event) {
+  const { request } = event;
+  const cache = await caches.open(CACHE_NAME);
+  const clave = claveDePagina(request);
+
+  // Red: se intenta siempre para traer la versión más nueva y refrescar la copia.
+  const red = fetch(request).then((res) => {
+    if (res && res.ok) cache.put(clave, res.clone());
+    return res;
+  });
+  event.waitUntil(red.catch(() => {}));
+
+  const enCache = await cache.match(clave);
+
+  // Primera visita (aún sin copia): hay que esperar a la red.
+  if (!enCache) {
+    try { return await red; } catch (err) { return paginaDeRespaldo(cache, clave); }
   }
+
+  // Hay copia: gana la red si responde bien y a tiempo; si no, la copia.
+  // (Sin conexión el fetch falla al instante, así que abre de inmediato.)
+  const espera = new Promise((r) => setTimeout(() => r(null), NAV_TIMEOUT_MS));
+  const res = await Promise.race([
+    red.then((r) => (r && (r.ok || r.type === 'opaqueredirect') ? r : null)).catch(() => null),
+    espera,
+  ]);
+  return res || enCache;
+}
+
+// Sin copia exacta de la página pedida y sin red: se abre la app (nunca la página equivocada
+// si la solicitada sí está guardada).
+async function paginaDeRespaldo(cache, clave) {
+  return (
+    (await cache.match(clave)) ||
+    (await cache.match(new URL('./index.html', self.registration.scope).href)) ||
+    Response.error()
+  );
 }
 
 async function staleWhileRevalidate(event) {
@@ -139,8 +212,7 @@ async function staleWhileRevalidate(event) {
 
   const networkFetch = fetch(request)
     .then((response) => {
-      // Solo guardamos respuestas válidas (200 normales, u "opacas"
-      // de recursos CDN cross-origin sin CORS).
+      // Guarda respuestas válidas (200 normales u "opacas" de CDN sin CORS).
       if (response && (response.ok || response.type === 'opaque')) {
         cache.put(request, response.clone());
       }
@@ -148,11 +220,8 @@ async function staleWhileRevalidate(event) {
     })
     .catch(() => undefined);
 
-  // Mantiene vivo al SW hasta que la actualización en segundo plano
-  // termine, aunque ya hayamos respondido con la versión en cache.
   event.waitUntil(networkFetch);
 
-  // Si ya está en cache, respondemos al instante (offline-friendly).
-  // Si no está, esperamos la red (primera visita a ese recurso).
-  return cached || (await networkFetch) || cached;
+  if (cached) return cached;
+  return (await networkFetch) || Response.error();
 }
