@@ -283,6 +283,13 @@ body::before {
   display: none; animation: fadeIn .4s var(--smooth);
 }
 .desc-preview.show { display: block; }
+.desc-preview .desc-item + .desc-item { margin-top: .6rem; padding-top: .6rem; border-top: 1px dashed rgba(200,137,58,.45); }
+.desc-preview .desc-item strong { color: var(--amber); }
+.comp-hint { font-size: .78rem; color: var(--ink-faint); margin: -4px 0 12px; }
+.toggle-row { display: flex; align-items: center; gap: 8px; text-transform: none; cursor: pointer;
+  font-weight: 600; font-size: .85rem; color: var(--ink-m); margin: 0 0 16px; }
+.toggle-row input { width: auto; margin: 0; cursor: pointer; }
+.oculto-dim input { opacity: .45; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: none; } }
 
 /* ── COLUMNA LATERAL (Sidebar Herramientas) ── */
@@ -692,6 +699,12 @@ body::before {
 }
 
 </style>
+<style>
+.ql-editor p[data-pb]{ font-size:0 !important; line-height:0; color:transparent; margin:.9rem 0; padding:.7rem 0; border-top:2px dashed var(--amber); position:relative; }
+.ql-editor p[data-pb]::before{ content:"Aquí empieza una página nueva"; position:absolute; left:50%; top:-.7rem; transform:translateX(-50%); font:600 .72rem 'DM Sans',sans-serif; line-height:1.3; white-space:nowrap; color:var(--amber); background:var(--surface); padding:0 .7rem; }
+.ql-editor p[data-pb="h"]::before{ content:"Aquí empieza una página horizontal"; }
+.ql-editor p[data-pb="v"]::before{ content:"Aquí empieza una página vertical"; }
+</style>
 </head>
 <body>
 
@@ -726,6 +739,10 @@ body::before {
           <input type="text" id="control" placeholder="Ej. 23060001" maxlength="20">
         </div>
       </div>
+      <label class="toggle-row" for="ocultar_nombre">
+        <input type="checkbox" id="ocultar_nombre">
+        Ocultar nombre y No. de control (queda en blanco en el documento)
+      </label>
       <div class="grid2">
         <div class="field">
           <label>División / Carrera</label>
@@ -746,6 +763,10 @@ body::before {
           <input type="date" id="fecha">
         </div>
       </div>
+      <label class="toggle-row" for="ocultar_fecha" style="margin-top:14px;margin-bottom:0">
+        <input type="checkbox" id="ocultar_fecha">
+        Ocultar fecha (se dejan solo las diagonales  __ / __ / ____ )
+      </label>
     </div>
 
     <div class="card" id="sec_asignatura">
@@ -778,7 +799,8 @@ body::before {
     </div>
 
     <div class="card" id="card_competencia" style="display:none">
-      <div class="card-title">③ Competencia No.</div>
+      <div class="card-title">③ Competencia(s) No.</div>
+      <p class="comp-hint">Puedes marcar una o varias. Se insertan de arriba hacia abajo siguiendo el número de competencia.</p>
       <div class="comp-grid" id="comp_grid"></div>
       <div class="desc-preview" id="desc_preview"></div>
     </div>
@@ -1019,7 +1041,7 @@ let state = {
 };
 
 const canvas = document.getElementById('dv_renderCanvas');
-const ctx = canvas.getContext('2d');
+let ctx = canvas.getContext('2d');   // «let»: exportPages() lo cambia un instante para dibujar en un canvas aparte
 const viewport = document.getElementById('dv_viewport');
 const canvasHost = document.getElementById('dv_canvasHost');
 const emptyState = document.getElementById('dv_emptyState');
@@ -1264,6 +1286,7 @@ function parseParaProps(pPrEl){
   }
   const pageBreakBefore = child(pPrEl, 'pageBreakBefore');
   if (pageBreakBefore) p.pageBreakBefore = true;
+  if (child(pPrEl, 'sectPr')) p.sectBreakAfter = true;
   const keepNext = child(pPrEl, 'keepNext');
   if (keepNext) p.keepNext = true;
   return p;
@@ -1445,7 +1468,7 @@ async function loadDocument(zip){
   const body = child(root, 'body');
   if (!body) throw new Error('No se encontró <w:body> en el documento.');
 
-  const sectPr = child(body, 'sectPr');
+  const sectPr = Array.from(body.getElementsByTagName('w:sectPr')).find(x => x.getAttribute('w:rsidR') === '00D7A001') || child(body, 'sectPr');
   if (sectPr){
     const pgSz = child(sectPr, 'pgSz');
     const pgMar = child(sectPr, 'pgMar');
@@ -1481,6 +1504,7 @@ async function loadDocument(zip){
   }
 
   state.blocks = parseBodyChildren(body);
+  state.blocks.forEach((b, i) => { if (b && b.sectBreakAfter && state.blocks[i + 1]) state.blocks[i + 1].pageBreakBefore = true; });
 }
 
 async function loadHeadersFooters(zip){
@@ -2143,12 +2167,9 @@ function sumColWidths(colWidths, from, span){
 /* =========================================================================
    7) RENDERIZADO EN CANVAS
    ========================================================================= */
-async function renderAllPages(){
-  const pagesData = state.pages;
-  const zoom = state.zoom;
-
+async function preloadAllImages(){
   const dataUrls = new Set();
-  for (const p of pagesData){
+  for (const p of state.pages){
     for (const op of p.ops){ if (op.op === 'image') dataUrls.add(op.dataUrl); }
     for (const op of p.floatingBehind){ dataUrls.add(op.dataUrl); }
     for (const op of p.floatingFront){ dataUrls.add(op.dataUrl); }
@@ -2162,6 +2183,48 @@ async function renderAllPages(){
     }
   }
   await Promise.all(Array.from(dataUrls).map(preloadImage));
+}
+
+// Encabezado / pie que le corresponden a la página i (y dónde empieza el pie)
+function pageLayers(i){
+  const useFirst = (i === 0) && state.page.titlePg;
+  const headerData = (useFirst && state.headerLayout.first) || state.headerLayout.default;
+  const footerData = (useFirst && state.footerLayout.first) || state.footerLayout.default;
+  let footerTopY = 0;
+  if (footerData) footerTopY = state.page.h - state.page.footerDistPx - footerData.height;
+  return { headerData, footerData, footerTopY };
+}
+
+// Dibuja TODO el contenido de una página (fondo flotante, encabezado, pie, cuerpo y primer plano).
+// Lo comparten la vista en pantalla y la exportación a PDF, para que se vean idénticas.
+function drawPageContent(page, i, offsetY){
+  const { headerData, footerData, footerTopY } = pageLayers(i);
+
+  drawFloatingLayer(sortByRelativeHeight(page.floatingBehind), offsetY);
+
+  if (headerData){
+    drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingBehind), state.page.mL, state.page.headerDistPx, offsetY);
+    drawOpsShifted(headerData.ops, state.page.mL, state.page.headerDistPx, offsetY);
+  }
+
+  if (footerData){
+    drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingBehind), state.page.mL, footerTopY, offsetY);
+    drawOpsShifted(footerData.ops, state.page.mL, footerTopY, offsetY);
+  }
+
+  drawOps(page.ops, offsetY);
+
+  if (headerData) drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingFront), state.page.mL, state.page.headerDistPx, offsetY);
+  if (footerData) drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingFront), state.page.mL, footerTopY, offsetY);
+
+  drawFloatingLayer(sortByRelativeHeight(page.floatingFront), offsetY);
+}
+
+async function renderAllPages(){
+  const pagesData = state.pages;
+  const zoom = state.zoom;
+
+  await preloadAllImages();
 
   const pageW = state.page.w;
   const totalHeight = pagesData.reduce((acc,p) => acc + p.h + PAGE_GAP, 0);
@@ -2178,43 +2241,51 @@ async function renderAllPages(){
   for (let i = 0; i < pagesData.length; i++){
     const page = pagesData[i];
     drawPageSheet(offsetY, pageW, page.h);
-
-    const useFirst = (i === 0) && state.page.titlePg;
-    const headerData = (useFirst && state.headerLayout.first) || state.headerLayout.default;
-    const footerData = (useFirst && state.footerLayout.first) || state.footerLayout.default;
-
-    // FIX: Declare footerTopY here so it exists for the entire page loop
-    let footerTopY = 0; 
-    if (footerData) {
-      footerTopY = state.page.h - state.page.footerDistPx - footerData.height;
-    }
-
-    drawFloatingLayer(sortByRelativeHeight(page.floatingBehind), offsetY);
-    
-    if (headerData){
-      drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingBehind), state.page.mL, state.page.headerDistPx, offsetY);
-      drawOpsShifted(headerData.ops, state.page.mL, state.page.headerDistPx, offsetY);
-    }
-    
-    if (footerData){
-      drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingBehind), state.page.mL, footerTopY, offsetY);
-      drawOpsShifted(footerData.ops, state.page.mL, footerTopY, offsetY);
-    }
-
-    drawOps(page.ops, offsetY);
-
-    if (headerData) drawFloatingLayerShifted(sortByRelativeHeight(headerData.floatingFront), state.page.mL, state.page.headerDistPx, offsetY);
-    
-    // footerTopY is now perfectly accessible here!
-    if (footerData) drawFloatingLayerShifted(sortByRelativeHeight(footerData.floatingFront), state.page.mL, footerTopY, offsetY);
-    
-    drawFloatingLayer(sortByRelativeHeight(page.floatingFront), offsetY);
-
+    drawPageContent(page, i, offsetY);
     offsetY += page.h + PAGE_GAP;
   }
 
   pageIndicator.textContent = `${pagesData.length} página${pagesData.length===1?'':'s'}`;
   if (typeof window.dvOnRendered === 'function'){ try { window.dvOnRendered(); } catch(e){ console.error(e); } }
+}
+
+/* ── EXPORTACIÓN (PDF): una página a la vez, en su propio canvas y a la resolución pedida ──
+   `scale` = píxeles de salida por píxel de layout (ppp / 96). Por cada página dibuja de forma
+   SÍNCRONA (así el canvas de la pantalla nunca se mezcla) y entrega el canvas + los textos con
+   su posición, para que el PDF pueda llevar una capa de texto seleccionable. */
+function collectPageTexts(page, i){
+  const { headerData, footerData, footerTopY } = pageLayers(i);
+  const out = [];
+  const add = (ops, sx, sy) => ops.forEach(op => {
+    if (op.op !== 'text' || !op.text || !op.text.trim()) return;
+    const st = op.style || {};
+    out.push({ x: op.x + sx, y: op.y + sy, w: op.w || 0, size: st.sizePx || 16, bold: !!st.bold, text: op.text });
+  });
+  add(page.ops, 0, 0);
+  if (headerData) add(headerData.ops, state.page.mL, state.page.headerDistPx);
+  if (footerData) add(footerData.ops, state.page.mL, footerTopY);
+  out.sort((a, b) => (Math.round(a.y / 3) - Math.round(b.y / 3)) || (a.x - b.x));
+  return out;
+}
+async function exportPages(scale, onPage){
+  if (!state.pages.length) throw new Error('No hay un documento renderizado para exportar.');
+  await preloadAllImages();
+  const total = state.pages.length;
+  for (let i = 0; i < total; i++){
+    const page = state.pages[i];
+    const off = document.createElement('canvas');
+    off.width = Math.max(1, Math.round(state.page.w * scale));
+    off.height = Math.max(1, Math.round(page.h * scale));
+    const prev = ctx;
+    try {
+      ctx = off.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, off.width, off.height);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      drawPageContent(page, i, 0);
+    } finally { ctx = prev; }
+    await onPage(off, { w: state.page.w, h: page.h, texts: collectPageTexts(page, i) }, i, total);
+  }
 }
 
 function sortByRelativeHeight(list){
@@ -2375,6 +2446,7 @@ window.DocxViewerEngine = {
   loadBlob: handleFile,
   setStatus: setStatus,
   getCanvas: () => canvas,
+  exportPages: (scale, onPage) => exportPages(scale, onPage),
   getZoom: () => state.zoom,
   setZoom: (z) => applyZoom(z),
   getLayout: () => ({
@@ -2792,7 +2864,8 @@ function saveMateriaModal() {
 /* ════════════════════════════════════════
    ESTADO Y UTILIDADES GLOBALES
 ════════════════════════════════════════ */
-let selectedComp = null;
+let selectedComp = null;      // primera competencia marcada (compatibilidad con otros módulos)
+let selectedComps = [];        // todas las competencias marcadas, ordenadas
 let selectedIndicadores = [];
 const el = id => document.getElementById(id);
 
@@ -2829,7 +2902,7 @@ function cargarLS() {
 ════════════════════════════════════════ */
 function updateStepper() {
   const mat = el('asignatura_select').value;
-  const s1 = el('nombre').value.trim() && el('control').value.trim();
+  const s1 = el('ocultar_nombre').checked || (el('nombre').value.trim() && el('control').value.trim());
   const s2 = mat !== '';
   const s3 = selectedComp !== null || (mat === '__vacio__' && !customMateriaData);
   ['step1','step2','step3','step4'].forEach(id => el(id).classList.remove('active','done'));
@@ -2849,7 +2922,9 @@ el('asignatura_select').addEventListener('change', function() {
   el('card_comp_manual').style.display = val === '__vacio__' ? 'block' : 'none';
 
   selectedComp = null;
+  selectedComps = [];
   selectedIndicadores = [];
+  el('desc_preview').innerHTML = '';
   el('desc_preview').className = 'desc-preview';
 
   if(val && val !== '__vacio__' && asignaturasData[val]) {
@@ -2884,17 +2959,37 @@ function renderIndGrid(indicadores) {
   });
 }
 
+/* "4" · "4 y 5" · "1,2,3,4,5" (mismo formato que en los formatos de ejemplo) */
+function formatearNumsComp(nums) {
+  if(nums.length <= 1) return nums.join('');
+  if(nums.length === 2) return nums[0] + ' y ' + nums[1];
+  return nums.join(',');
+}
+
+function renderDescPreview() {
+  const prev = el('desc_preview');
+  prev.innerHTML = '';
+  const data = asignaturasData[el('asignatura_select').value];
+  if(!data || !selectedComps.length) { prev.className = 'desc-preview'; return; }
+  selectedComps.forEach(n => {
+    const t = data.competencias[n - 1];
+    if(!t) return;
+    const d = document.createElement('div'); d.className = 'desc-item';
+    const b = document.createElement('strong'); b.textContent = n + '. ';
+    d.appendChild(b); d.appendChild(document.createTextNode(t));
+    prev.appendChild(d);
+  });
+  prev.className = 'desc-preview show';
+}
+
 function selectComp(num, btn) {
-  document.querySelectorAll('.comp-btn').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-  selectedComp = num;
-  const mat = el('asignatura_select').value;
-  const data = asignaturasData[mat];
-  if(data && data.competencias[num-1]) {
-    const prev = el('desc_preview');
-    prev.textContent = data.competencias[num-1];
-    prev.className = 'desc-preview show';
-  }
+  // Alterna: se pueden marcar varias competencias a la vez
+  btn.classList.toggle('active');
+  if(selectedComps.includes(num)) selectedComps = selectedComps.filter(n => n !== num);
+  else selectedComps.push(num);
+  selectedComps.sort((a, b) => a - b);
+  selectedComp = selectedComps.length ? selectedComps[0] : null;
+  renderDescPreview();
   updateStepper();
 }
 
@@ -2926,15 +3021,16 @@ function validar() {
   const nombre   = el('nombre').value.trim();
   const control  = el('control').value.trim();
   const materia  = el('asignatura_select').value;
-  if(!nombre)   { showError('Ingresa tu nombre completo.'); return false; }
-  if(!control)  { showError('Ingresa tu No. de Control.'); return false; }
+  const ocultaNombre = el('ocultar_nombre').checked;
+  if(!ocultaNombre && !nombre)   { showError('Ingresa tu nombre completo.'); return false; }
+  if(!ocultaNombre && !control)  { showError('Ingresa tu No. de Control.'); return false; }
   if(!materia)  { showError('Selecciona una materia.'); return false; }
   if(materia === '__vacio__') {
     if(!el('materia_manual').value.trim()) { showError('Ingresa el nombre de la asignatura.'); return false; }
     if(!el('docente_manual').value.trim()) { showError('Ingresa el nombre del docente.'); return false; }
     if(!el('comp_manual_num').value.trim()) { showError('Ingresa el número de competencia.'); return false; }
   } else {
-    if(selectedComp === null) { showError('Selecciona una competencia.'); return false; }
+    if(!selectedComps.length) { showError('Selecciona al menos una competencia.'); return false; }
   }
   return true;
 }
@@ -2948,21 +3044,35 @@ function convertirHtmlAWordXML(htmlContenido) {
   let bodyXml = "";
   const bloques = doc.body.childNodes;
   
-  const pPrEstandar = '<w:pPr><w:jc w:val="left"/></w:pPr>';
+  const pPrDe = el => { const m = /ql-align-(center|right|justify)/.exec((el && el.className) || ''); return '<w:pPr><w:jc w:val="' + (m ? (m[1] === 'justify' ? 'both' : m[1]) : 'left') + '"/></w:pPr>'; };
+  const pPrEstandar = pPrDe(null);
+  let numLi = 0, oriActual = 'v';
 
   bloques.forEach(bloque => {
     if (bloque.nodeType === Node.ELEMENT_NODE) {
       if (bloque.nodeName === 'UL' || bloque.nodeName === 'OL') {
+        numLi = 0;
         bloque.childNodes.forEach(li => {
           if (li.nodeType === Node.ELEMENT_NODE && li.nodeName === 'LI') {
-            bodyXml += "<w:p>" + pPrEstandar;
-            bodyXml += '<w:r><w:rPr><w:rFonts w:ascii="Gotham Book" w:hAnsi="Gotham Book" w:cs="Gotham Book"/><w:b/></w:rPr><w:t xml:space="preserve">• </w:t></w:r>';
+            const ord = (li.getAttribute('data-list') || (bloque.nodeName === 'OL' ? 'ordered' : 'bullet')) === 'ordered';
+            if (!ord) numLi = 0;
+            bodyXml += "<w:p>" + pPrDe(li);
+            bodyXml += '<w:r><w:rPr><w:rFonts w:ascii="Gotham Book" w:hAnsi="Gotham Book" w:cs="Gotham Book"/><w:b/></w:rPr><w:t xml:space="preserve">' + (ord ? (++numLi) + '. ' : '• ') + '</w:t></w:r>';
             bodyXml += procesarNodo(li, { bold: false, italic: false, underline: false, size: null });
             bodyXml += "</w:p>";
           }
         });
+      } else if (/^\[\[(nueva-pagina|pagina-horizontal|pagina-vertical)\]\]$/.test((bloque.textContent || '').trim())) {
+        const mk = (bloque.textContent || '').trim();
+        const destino = mk === '[[pagina-horizontal]]' ? 'h' : (mk === '[[pagina-vertical]]' ? 'v' : oriActual);
+        if (destino !== oriActual) {
+          // salto de sección: lo cierra con la orientación actual; aplicarOrientaciones() completa el sectPr real
+          bodyXml += '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:sectPr><w:pgSz w:w="' + (oriActual === 'v' ? '1' : '3') + '" w:h="2"/></w:sectPr></w:pPr></w:p>';
+          oriActual = destino;
+        } else
+        bodyXml += '<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:jc w:val="left"/></w:pPr></w:p>';
       } else {
-        bodyXml += "<w:p>" + pPrEstandar;
+        bodyXml += "<w:p>" + pPrDe(bloque);
         bodyXml += procesarNodo(bloque, { bold: false, italic: false, underline: false, size: null });
         bodyXml += "</w:p>";
       }
@@ -2972,6 +3082,11 @@ function convertirHtmlAWordXML(htmlContenido) {
   return bodyXml;
 }
 
+function hexDe(c) {
+  const h = /^#([0-9a-f]{6})$/i.exec(c); if (h) return h[1].toUpperCase();
+  const r = /rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(c);
+  return r ? [r[1], r[2], r[3]].map(n => (+n).toString(16).padStart(2, '0')).join('').toUpperCase() : null;
+}
 function procesarNodo(nodo, formatoActual ) {
   let xmlResultado = "";
   let formato = { ...formatoActual };
@@ -2979,6 +3094,8 @@ function procesarNodo(nodo, formatoActual ) {
   if (nodo.nodeName === 'STRONG' || nodo.nodeName === 'B') formato.bold = true;
   if (nodo.nodeName === 'EM' || nodo.nodeName === 'I') formato.italic = true;
   if (nodo.nodeName === 'U') formato.underline = true;
+  if (nodo.nodeName === 'S' || nodo.nodeName === 'STRIKE') formato.strike = true;
+  if (nodo.style && nodo.style.color) { const hc = hexDe(nodo.style.color); if (hc) formato.color = hc; }
   if (nodo.nodeName === 'H3') {
     formato.size = "36"; // Tamaño 16pt para el Word
     formato.bold = true; // Forzamos negrita para los subtítulos
@@ -3014,6 +3131,8 @@ function procesarNodo(nodo, formatoActual ) {
     rPr += '<w:rFonts w:ascii="Gotham Book" w:hAnsi="Gotham Book" w:cs="Gotham Book"/>';
     if (formato.bold) rPr += "<w:b/>";
     if (formato.italic) rPr += "<w:i/>";
+    if (formato.strike) rPr += "<w:strike/>";
+    if (formato.color) rPr += `<w:color w:val="${formato.color}"/>`;
     if (formato.underline) rPr += '<w:u w:val="single"/>';
     if (formato.size) rPr += `<w:sz w:val="${formato.size}"/>`; 
     rPr += "</w:rPr>";
@@ -3046,10 +3165,14 @@ function recopilarDatosFormulario() {
   const control   = el('control').value.trim();
   const division  = el('division').value.trim();
   const grupo     = el('grupo').value.trim();
-  const fecha     = formatFecha(el('fecha').value);
+  const ocultarNombre = el('ocultar_nombre').checked;
+  const ocultarFecha  = el('ocultar_fecha').checked;
+  // Fecha oculta: se conservan las diagonales para llenarla a mano
+  const NB = '\u00A0';
+  const fecha = ocultarFecha ? (NB.repeat(8) + '/' + NB.repeat(8) + '/' + NB.repeat(8)) : formatFecha(el('fecha').value);
   const evidencia = el('evidencia').value.trim();
 
-  let materia, docente, compNum, compDesc;
+  let materia, docente, compNum, compDesc, compNums = [];
 
   if(materia_sel === '__vacio__') {
     materia = el('materia_manual').value.trim();
@@ -3061,8 +3184,9 @@ function recopilarDatosFormulario() {
     if (!data) return null;
     materia   = materia_sel;
     docente   = data.docente;
-    compNum   = selectedComp !== null ? String(selectedComp) : '';
-    compDesc  = selectedComp !== null ? (data.competencias[selectedComp - 1] || '') : '';
+    compNums  = selectedComps.slice().sort((a, b) => a - b);
+    compNum   = formatearNumsComp(compNums);
+    compDesc  = compNums.map(n => data.competencias[n - 1] || '').filter(Boolean).join(' ');
   }
 
   const indLetras = selectedIndicadores.map(i => i.letra);
@@ -3072,7 +3196,10 @@ function recopilarDatosFormulario() {
   return {
     githubUrl: urlFinal,
     nombre, control, division, grupo, fecha,
-    materia, docente, compNum, compDesc, indLetras, indFull, evidencia, materia_sel
+    materia, docente, compNum, compNums,
+    compFile: compNums.length ? compNums.join('-') : String(compNum).replace(/[\\/:*?"<>|\s]+/g, '_'),
+    compDesc, indLetras, indFull, evidencia, materia_sel,
+    ocultarNombre, ocultarFecha
   };
 }
 
@@ -3100,7 +3227,7 @@ async function generarDocumento() {
     if (!opts) throw new Error('Completa el formulario antes de generar el documento.');
     let blob = await procesarDesdeGithub(opts);
 
-    const filename = `${opts.evidencia.replace(/\s+/g,'_')}_${opts.nombre.replace(/\s+/g,'_')}__${opts.materia.replace(/\s+/g,'_')}_C${opts.compNum}.docx`;
+    const filename = `${opts.evidencia.replace(/\s+/g,'_')}_${opts.nombre.replace(/\s+/g,'_')}__${opts.materia.replace(/\s+/g,'_')}_C${opts.compFile || opts.compNum}.docx`;
     saveAs(blob, filename);
     showSuccess('✓ Documento generado y descargado: ' + filename);
   } catch(e) {
@@ -3174,8 +3301,8 @@ function procesarFilasDeTabla(xml, opts) {
       const txtEtiqueta = extraerTexto(celdas[i].match).toLowerCase().trim();
       let nuevoValor = null;
 
-      if(/nombre.*alumno|nombre.*estudiante|^nombre$/i.test(txtEtiqueta)) nuevoValor = opts.nombre + ' ' + opts.control;
-      else if(/no\.?\s*control|n[uú]mero.*control|control/i.test(txtEtiqueta)) nuevoValor = opts.nombre + ' ' + opts.control;
+      if(/nombre.*alumno|nombre.*estudiante|^nombre$/i.test(txtEtiqueta)) nuevoValor = opts.ocultarNombre ? '' : opts.nombre + ' ' + opts.control;
+      else if(/no\.?\s*control|n[uú]mero.*control|control/i.test(txtEtiqueta)) nuevoValor = opts.ocultarNombre ? '' : opts.nombre + ' ' + opts.control;
       else if(/divisi[oó]n|carrera|programa/i.test(txtEtiqueta)) nuevoValor = opts.division;
       else if(/grupo/i.test(txtEtiqueta)) nuevoValor = opts.grupo;
       else if(/fecha/i.test(txtEtiqueta)) nuevoValor = opts.fecha;
@@ -3212,31 +3339,29 @@ function filtrarCompetencias(xml, opts) {
   const data = asignaturasData[opts.materia_sel];
   if(!data) return xml;
 
-  const compElegida = String(opts.compNum);
-  const todasComps  = data.competencias;
+  const nums = (opts.compNums && opts.compNums.length)
+    ? opts.compNums
+    : (parseInt(opts.compNum) ? [parseInt(opts.compNum)] : []);
+  if(!nums.length) return xml;
+  const todasComps = data.competencias;
 
-  xml = xml.replace(/(<w:tr\b[\s\S]*?<\/w:tr>)/g, fila => {
+  // El número de competencia(s) ya lo escribe procesarFilasDeTabla ("4", "4 y 5", "1,2,3,4,5");
+  // aquí solo se dejan las descripciones de las competencias marcadas, en orden ascendente.
+  return xml.replace(/(<w:tr\b[\s\S]*?<\/w:tr>)/g, fila => {
     const celdas = extraerCeldas(fila);
     if(celdas.length < 2) return fila;
 
     let filaModificada = fila;
-
     for(let i = 0; i < celdas.length - 1; i++) {
       const txtEtiq = extraerTexto(celdas[i]).toLowerCase().trim();
-      const celdaValor = celdas[i + 1];
-
-      if(/competencia.*no|no.*competencia|competencia\s*#|n[uú]m.*competencia/i.test(txtEtiq)) {
-        const nueva = limpiarNumerosCompetencia(celdaValor, compElegida, data.total_comp);
-        filaModificada = filaModificada.replace(celdaValor, nueva);
-      }
       if(/descripci[oó]n/i.test(txtEtiq)) {
-        const nueva = limpiarDescripcionesCompetencia(celdaValor, compElegida, todasComps);
-        filaModificada = filaModificada.replace(celdaValor, nueva);
+        const celdaValor = celdas[i + 1];
+        const nueva = limpiarDescripcionesCompetencia(celdaValor, nums, todasComps);
+        filaModificada = filaModificada.replace(celdaValor, () => nueva);
       }
     }
     return filaModificada;
   });
-  return xml;
 }
 
 function extraerCeldas(fila) {
@@ -3258,28 +3383,38 @@ function limpiarNumerosCompetencia(celda, compElegida, total) {
   return reconstruirCelda(celda, resultado.length > 0 ? resultado : [crearParrafoTexto(celda, compElegida)]);
 }
 
-function limpiarDescripcionesCompetencia(celda, compElegida, todasComps) {
-  const descElegida = todasComps[parseInt(compElegida) - 1];
-  if(!descElegida) return celda;
+function limpiarDescripcionesCompetencia(celda, nums, todasComps) {
+  const norm = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const descs = todasComps.map(norm);
+  const K = 25;
+  // ¿A qué competencia pertenece este párrafo? (texto completo o inicio del texto)
+  const idxDe = txt => {
+    let i = descs.findIndex(d => d && d === txt);
+    if(i >= 0) return i;
+    if(txt.length < 12) return -1;
+    return descs.findIndex(d => d && (txt.startsWith(d.slice(0, K)) || d.startsWith(txt.slice(0, K))));
+  };
 
-  const parrafos = extraerParrafos(celda);
-  const conTexto = parrafos.filter(p => extraerTexto(p).trim().length > 0);
-  const numActual = parseInt(compElegida);
-  const numSiguiente = numActual + 1;
-  let guardar = false;
-  const elegidos = [];
-  const firmaActual = descElegida.toLowerCase().trim().substring(0, 20);
-  const descSiguiente = todasComps[numSiguiente - 1];
-  const firmaSiguiente = descSiguiente ? descSiguiente.toLowerCase().trim().substring(0, 20) : null;
-  
-  for (let i = 0; i < conTexto.length; i++) {
-    const txtParagraph = extraerTexto(conTexto[i]).toLowerCase().trim();
-    if (txtParagraph.includes(firmaActual) || firmaActual.includes(txtParagraph)) guardar = true;
-    else if (firmaSiguiente && (txtParagraph.includes(firmaSiguiente) || firmaSiguiente.includes(txtParagraph))) guardar = false;
-    if (guardar) elegidos.push(conTexto[i]);
-  }
-  const resultado = elegidos.length > 0 ? elegidos : [crearParrafoTexto(celda, descElegida)];
-  return reconstruirCelda(celda, resultado);
+  // Agrupa los párrafos de la plantilla por competencia (un párrafo sin firma propia
+  // se considera continuación de la competencia anterior).
+  const grupos = {};
+  let actual = -1;
+  extraerParrafos(celda).forEach(p => {
+    const t = norm(extraerTexto(p));
+    if(!t) return;
+    const i = idxDe(t);
+    if(i >= 0) actual = i;
+    if(actual >= 0) (grupos[actual] = grupos[actual] || []).push(p);
+  });
+
+  // Salida: de arriba hacia abajo siguiendo el número de competencia
+  const salida = [];
+  nums.slice().sort((a, b) => a - b).forEach(n => {
+    const i = n - 1;
+    if(grupos[i]) salida.push(...grupos[i]);
+    else if(todasComps[i]) salida.push(crearParrafoTexto(celda, todasComps[i]));
+  });
+  return salida.length ? reconstruirCelda(celda, salida) : celda;
 }
 
 function extraerParrafos(celda) { return celda.match(/<w:p\b[\s\S]*?<\/w:p>/g) || []; }
@@ -3402,6 +3537,16 @@ function hookPreviewListeners() {
     const e = el(id); if(e) e.addEventListener('input', scheduleDocxPreview);
   });
   el('asignatura_select').addEventListener('change', scheduleDocxPreview);
+
+  // Ocultar nombre/control y fecha
+  const aplicarOcultar = () => {
+    const gn = el('nombre').closest('.grid2'); if(gn) gn.classList.toggle('oculto-dim', el('ocultar_nombre').checked);
+    const gf = el('fecha').closest('.field');  if(gf) gf.classList.toggle('oculto-dim', el('ocultar_fecha').checked);
+  };
+  ['ocultar_nombre','ocultar_fecha'].forEach(id => el(id).addEventListener('change', () => {
+    aplicarOcultar(); updateStepper(); scheduleDocxPreview();
+  }));
+  aplicarOcultar();
 }
 
 const _origSelectComp = selectComp;
@@ -3434,16 +3579,16 @@ window.addEventListener('DOMContentLoaded', () => {
 
   quill = new Quill('#editor-container', {
     theme: 'snow',
-    formats: [
-    'header', 
-    'bold', 'italic', 'underline', 
-    'list', 'bullet'
-    ],
+    formats: ['header','bold','italic','underline','strike','size','color','align','list','bullet'],
     modules: {
       toolbar: [
         [{ 'header': [1, 2, 3, false] }],
         [{ 'size': ['small', false, 'large', 'huge'] }],
-        ['bold', 'italic', 'underline', 'strike']
+        ['bold', 'italic', 'underline', 'strike'],
+        [{ 'list': 'ordered' }, { 'list': 'bullet' }],
+        [{ 'align': [] }],
+        [{ 'color': [] }],
+        ['clean']
       ]
     }
   });
@@ -3451,6 +3596,20 @@ window.addEventListener('DOMContentLoaded', () => {
   quill.on('text-change', () => {
     scheduleDocxPreview();
   });
+
+  // El salto de página se guarda como [[nueva-pagina]], pero aquí se muestra como una línea con etiqueta
+  let marcando = false;
+  const marcarSaltos = () => {
+    if (marcando) return; marcando = true;
+    quill.root.querySelectorAll('p').forEach(p => {
+      const t = { '[[nueva-pagina]]': 'n', '[[pagina-horizontal]]': 'h', '[[pagina-vertical]]': 'v' }[p.textContent.trim()];
+      if (t) { if (p.getAttribute('data-pb') !== t) p.setAttribute('data-pb', t); }
+      else if (p.hasAttribute('data-pb')) p.removeAttribute('data-pb');
+    });
+    marcando = false;
+  };
+  quill.on('text-change', marcarSaltos);
+  marcarSaltos();
 
   el('insertar_texto_adicional').addEventListener('change', function() {
     el('editor_wrapper').style.display = this.checked ? 'block' : 'none';
@@ -4197,13 +4356,43 @@ body.tm-on .tm-hide-in-team{ display:none !important; }
     zip.file("word/document.xml", xml);
   }
 
+
+  // Convierte los saltos de sección provisionales en <w:sectPr> reales (copia del de la plantilla, vertical u horizontal)
+  function aplicarOrientaciones(zip) {
+    const f = zip.file("word/document.xml"); if (!f) return;
+    let xml = f.asText();
+    const re = /<w:sectPr><w:pgSz w:w="([13])" w:h="2"\/><\/w:sectPr>/g;
+    const cierres = [...xml.matchAll(re)].map(m => (m[1] === "1" ? "v" : "h"));
+    if (!cierres.length) return;
+    const fin = xml.lastIndexOf("<w:sectPr"); if (fin < 0) return;
+    const bm = /^<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/.exec(xml.slice(fin)); if (!bm) return;
+    const base = bm[0], sz = /<w:pgSz\b[^>]*\/>/.exec(base); if (!sz) return;
+    const W = +(/w:w="(\d+)"/.exec(sz[0]) || [])[1], H = +(/w:h="(\d+)"/.exec(sz[0]) || [])[1]; if (!W || !H) return;
+    const lo = Math.min(W, H), hi = Math.max(W, H);
+    const variante = (o, primera, marca) => {
+      let t = base.replace(sz[0], o === "h" ? `<w:pgSz w:w="${hi}" w:h="${lo}" w:orient="landscape"/>` : `<w:pgSz w:w="${lo}" w:h="${hi}"/>`);
+      if (!primera) t = t.replace(/<w:titlePg\s*\/>/, "");
+      return marca ? t.replace(/^<w:sectPr\b([^>]*)>/, (m, a) => '<w:sectPr' + a.replace(/\s+w:rsidR="[^"]*"/, "") + ' w:rsidR="00D7A001">') : t;
+    };
+    const finalO = cierres[cierres.length - 1] === "v" ? "h" : "v";
+    xml = xml.slice(0, fin) + variante(finalO, false, false) + xml.slice(fin + base.length);
+    let n = 0;
+    xml = xml.replace(re, (m, c) => variante(c === "1" ? "v" : "h", n++ === 0, true));
+    xml = xml.replace(/(<\/w:sectPr><\/w:pPr>(?:<w:bookmarkStart[^>]*\/><w:bookmarkEnd[^>]*\/>)*<\/w:p>)(\s*<w:sectPr)/, "$1<w:p/>$2");
+    zip.file("word/document.xml", xml);
+  }
+
   // Se engancha al empaquetado: así sirve tanto para «Generar documento» como para la vista previa.
   if (window.PizZip && PizZip.prototype && typeof PizZip.prototype.generate === "function") {
     const _gen = PizZip.prototype.generate;
     PizZip.prototype.generate = function () {
-      if (activo() && !this.__imInyectado && this.file("word/document.xml")) {
+      if ((activo() || (window.EditorVisual && window.EditorVisual.activo)) && !this.__imInyectado && this.file("word/document.xml")) {
         try { inyectar(this); this.__imInyectado = true; }
         catch (e) { console.error("[Imágenes] No se pudieron insertar:", e); try { showError("No se pudieron insertar las imágenes: " + e.message); } catch (_) {} }
+      }
+      if (!this.__orientado && this.file("word/document.xml")) {
+        try { aplicarOrientaciones(this); } catch (e) { console.error("[Orientación] No se pudo aplicar:", e); }
+        this.__orientado = true;
       }
       return _gen.apply(this, arguments);
     };
@@ -4303,6 +4492,18 @@ body.ve-open{ overflow:hidden; }
 @media(max-width:899px){ .ve-body{ flex-direction:column; } .ve-side{ width:auto; max-height:42vh; border-left:0; border-top:1px solid rgba(0,0,0,.15); } }
 .ve-open-btn{ border:1.5px solid var(--amber); background:var(--amber-l); color:var(--amber); border-radius:var(--r-s); padding:8px 14px; font:700 .8rem 'DM Sans',sans-serif; cursor:pointer; }
 .ve-open-btn:hover{ background:var(--amber); color:#fff; }
+.ve-grid{ display:grid; grid-template-columns:repeat(4,1fr); gap:4px; margin-top:.3rem; }
+.ve-grid button, .ve-pages button{ border:1.5px solid rgba(28,25,23,.14); background:#fff; border-radius:6px; padding:6px 0; font:600 .74rem 'DM Sans',sans-serif; cursor:pointer; color:var(--ink); }
+.ve-grid button:hover, .ve-pages button:hover{ border-color:var(--amber); }
+.ve-grid button.on{ background:var(--amber-l); border-color:var(--amber); color:var(--amber); }
+.ve-sw{ display:flex; flex-wrap:wrap; gap:7px; margin-top:.3rem; }
+.ve-sw button{ width:24px; height:24px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 0 1.5px rgba(28,25,23,.28); cursor:pointer; padding:0; }
+.ve-pages{ display:flex; flex-wrap:wrap; gap:5px; margin-top:.3rem; }
+.ve-pages button{ min-width:34px; padding:6px 8px; }
+.ve-pb{ background:var(--amber-l); border-top:2px dashed var(--amber); }
+.ve-pb-h::before{ content:"Aquí empieza una página horizontal (se ve vertical aquí)" !important; }
+.ve-pb-v::before{ content:"Aquí empieza una página vertical" !important; }
+.ve-pb::before{ content:"Aquí empieza una página nueva"; position:absolute; left:8px; top:-1px; font:600 11px 'DM Sans',sans-serif; color:var(--amber); background:#fff; padding:1px 9px; border-radius:99px; }
 </style>
 
 <script>
@@ -4316,6 +4517,11 @@ body.ve-open{ overflow:hidden; }
   let layout = null, sel = null, editing = null, drag = null, resize = null;
   let fitPendiente = false, zoomPrev = 1, panelAbierto = false, pendingEdit = null, tBusy = null;
   let hostCanvas = null, nextSib = null;
+  let saltoSel = null; const SENT = "[[nueva-pagina]]";
+  const MARCAS = { n: SENT, v: "[[pagina-vertical]]", h: "[[pagina-horizontal]]" };
+  const tipoMarca = el => Object.keys(MARCAS).find(x => MARCAS[x] === el.textContent.trim()) || null;
+  const esMarca = el => !!tipoMarca(el);
+  const COLORES = ["#000000", "#923A28", "#C8893A", "#1B7A6E", "#2A6545", "#5B3E8F", "#1D4ED8"];
 
   /* ─── estructura ─── */
   const ov = document.createElement("div");
@@ -4323,8 +4529,9 @@ body.ve-open{ overflow:hidden; }
   ov.innerHTML = `
     <div class="ve-bar">
       <strong>✎ Editor visual</strong>
-      <span class="ve-sub">Haz clic en un texto para editarlo · arrastra una imagen y suéltala entre dos párrafos · el lado donde la sueltes define su alineación</span>
+      <span class="ve-sub">Haz clic en un texto para editarlo, darle estilo o crear páginas · arrastra las imágenes entre párrafos</span>
       <span class="ve-state" id="ve_state"></span>
+      <button type="button" id="ve_undo" title="Deshacer">↶</button><button type="button" id="ve_redo" title="Rehacer">↷</button>
       <button type="button" id="ve_zout" title="Alejar">−</button><span class="ve-zl" id="ve_zl">100%</span><button type="button" id="ve_zin" title="Acercar">+</button>
       <button type="button" id="ve_fit">Ajustar</button>
       <button type="button" class="ve-done" id="ve_close">Listo</button>
@@ -4375,6 +4582,8 @@ body.ve-open{ overflow:hidden; }
     if (panelAbierto) { panelAbierto = false; toggleVistaPrvia(); } else generarPreviewEnVivo();   // regenera sin marcadores
   }
   $("ve_close").addEventListener("click", cerrar);
+  $("ve_undo").addEventListener("click", () => { cerrarEdicion(false); try { quill.history.undo(); ocupado(); } catch (e) {} });
+  $("ve_redo").addEventListener("click", () => { cerrarEdicion(false); try { quill.history.redo(); ocupado(); } catch (e) {} });
   $("ve_zin").addEventListener("click", () => layout && DocxViewerEngine.setZoom(layout.zoom + 0.1));
   $("ve_zout").addEventListener("click", () => layout && DocxViewerEngine.setZoom(layout.zoom - 0.1));
   $("ve_fit").addEventListener("click", () => { fitPendiente = true; if (layout) DocxViewerEngine.setZoom(layout.zoom + 0.0001); });
@@ -4407,7 +4616,7 @@ body.ve-open{ overflow:hidden; }
     $("ve_msg").style.display = "none";
     $("ve_zl").textContent = Math.round(L.zoom * 100) + "%";
     clearTimeout(tBusy); layer.classList.remove("busy"); estado("✓ Actualizado");
-    construirCapa();
+    construirCapa(); marcarKb();
     if (!side.contains(document.activeElement)) inspector();
     if (pendingEdit != null) { const k = pendingEdit; pendingEdit = null; empezarEdicion(k, null, true); }
     if (sel != null) { const h = layer.querySelector('.ve-img[data-uid="' + sel + '"]'); if (h && !drag) h.scrollIntoView({ block: "nearest", inline: "nearest" }); }
@@ -4427,11 +4636,12 @@ body.ve-open{ overflow:hidden; }
     const guardado = editing && editing.box ? editing.box : null;
     if (guardado) guardado.remove();
     layer.innerHTML = "";
-    const g = geo();
+    const g = geo(), U0 = IM().unidadesTexto();
     rectsDe("txt").forEach(r => {
       const d = document.createElement("div");
-      d.className = "ve-hit ve-txt"; d.dataset.k = r.n;
-      d.style.cssText = `left:${g.X(g.cL) - 4}px; top:${g.Y(r.page, r.y0) - 2}px; width:${g.X(g.cW) + 8}px; height:${(r.y1 - r.y0) * g.z + 4}px;`;
+      const tm = U0 && U0.units[r.n] ? tipoMarca(U0.units[r.n].el) : null, pb = !!tm;
+      d.className = "ve-hit ve-txt" + (pb ? " ve-pb" + (tm !== "n" ? " ve-pb-" + tm : "") : ""); d.dataset.k = r.n;
+      d.style.cssText = (pb ? "min-height:24px;" : "") + `left:${g.X(g.cL) - 4}px; top:${g.Y(r.page, r.y0) - 2}px; width:${g.X(g.cW) + 8}px; height:${(r.y1 - r.y0) * g.z + 4}px;`;
       layer.appendChild(d);
     });
     rectsDe("cap").forEach(r => {
@@ -4458,7 +4668,7 @@ body.ve-open{ overflow:hidden; }
   /* ─── selección ─── */
   function seleccionar(uid) {
     if (sel === uid) return;
-    sel = uid;
+    sel = uid; saltoSel = null;
     layer.querySelectorAll(".ve-img").forEach(el => {
       const on = +el.dataset.uid === uid;
       el.classList.toggle("sel", on);
@@ -4490,7 +4700,7 @@ body.ve-open{ overflow:hidden; }
       }
       return;
     }
-    if (t === layer) { cerrarEdicion(true); if (sel != null) { sel = null; layer.querySelectorAll(".ve-img").forEach(el => { el.classList.remove("sel"); const x = el.querySelector(".ve-handle"); if (x) x.remove(); }); inspector(); } }
+    if (t === layer) { cerrarEdicion(true); if (saltoSel != null) { saltoSel = null; inspector(); } if (sel != null) { sel = null; layer.querySelectorAll(".ve-img").forEach(el => { el.classList.remove("sel"); const x = el.querySelector(".ve-handle"); if (x) x.remove(); }); inspector(); } }
   });
   layer.addEventListener("click", e => {
     const h = e.target.closest(".ve-txt");
@@ -4602,6 +4812,9 @@ body.ve-open{ overflow:hidden; }
         if (/font-weight:\s*(bold|[6-9]00)/i.test(st)) inner = "<strong>" + inner + "</strong>";
         if (/font-style:\s*italic/i.test(st)) inner = "<em>" + inner + "</em>";
         if (/text-decoration[^;]*underline/i.test(st)) inner = "<u>" + inner + "</u>";
+        if (/text-decoration[^;]*line-through/i.test(st)) inner = "<s>" + inner + "</s>";
+        const col = /(?:^|;)\s*color:\s*(#[0-9a-f]{3,6}|rgb\([\d,\s]+\))/i.exec(st);
+        if (col) inner = '<span style="color:' + col[1] + '">' + inner + "</span>";
         out += sz ? '<span class="' + sz + '">' + inner + "</span>" : inner;
       } else if (t === "DIV" || t === "P") out += (out && !/<br>$/.test(out) ? "<br>" : "") + saneado(n);
       else out += saneado(n);
@@ -4614,6 +4827,8 @@ body.ve-open{ overflow:hidden; }
     cerrarEdicion(true);
     const U = IM().unidadesTexto(); if (!U || !U.units[k]) return;
     const u = U.units[k];
+    if (esMarca(u.el)) { saltoSel = k; sel = null; inspector(); return; }
+    saltoSel = null;
     const r = rectsDe("txt").filter(x => x.n === k).sort((a, b) => a.page - b.page || a.y0 - b.y0)[0];
     if (!r) return;
     const g = geo();
@@ -4686,6 +4901,89 @@ body.ve-open{ overflow:hidden; }
     IM().aplicarUnidades(U.doc); ocupado();
   }
 
+  /* ─── herramientas de estilo, estructura y páginas ─── */
+  const interior = el => { const c = el.cloneNode(true); c.querySelectorAll(".ql-ui").forEach(x => x.remove()); return c.innerHTML; };
+  function listaUnidades(d) {
+    const l = [];
+    d.body.childNodes.forEach(b => { if (b.nodeType !== 1) return; if (/^[UO]L$/.test(b.nodeName)) b.childNodes.forEach(li => { if (li.nodeType === 1) l.push(li); }); else l.push(b); });
+    return l;
+  }
+  function mutar(k, fn) {
+    cerrarEdicion(true);
+    const U = IM().unidadesTexto(); if (!U || !U.units[k]) return;
+    const foco = fn(U.units[k], U.doc);
+    if (foco) { const i = listaUnidades(U.doc).indexOf(foco); if (i >= 0) pendingEdit = i; }
+    IM().aplicarUnidades(U.doc); ocupado();
+  }
+  function aParrafo(u, d) {
+    if (!u.li) return u.el;
+    const li = u.el, lista = u.parent, tras = [];
+    for (let s = li.nextElementSibling; s; s = s.nextElementSibling) tras.push(s);
+    const p = d.createElement("p"); p.innerHTML = interior(li); lista.after(p);
+    if (tras.length) { const l2 = lista.cloneNode(false); tras.forEach(x => l2.appendChild(x)); p.after(l2); }
+    li.remove(); if (!lista.querySelector("li")) lista.remove();
+    return p;
+  }
+  function cambiarTipo(u, d, t) {
+    const al = (/ql-align-\w+/.exec(u.el.className) || [""])[0];
+    const p = aParrafo(u, d), html = interior(p);
+    if (t === "ul" || t === "ol") {
+      const li = d.createElement("li"); li.setAttribute("data-list", t === "ul" ? "bullet" : "ordered"); li.innerHTML = html; if (al) li.classList.add(al);
+      const l = d.createElement("ol"); l.appendChild(li); p.replaceWith(l); return li;
+    }
+    const n = d.createElement(t); n.innerHTML = html; if (al) n.classList.add(al); p.replaceWith(n); return n;
+  }
+  function saltoDebajo(u, d, txt) {
+    const s = d.createElement("p"); s.textContent = txt || SENT; (u.li ? u.parent : u.el).after(s);
+    return s;
+  }
+  function agregarFinal(tipo) {
+    cerrarEdicion(true);
+    const cb = $("insertar_texto_adicional"); if (!cb.checked) { cb.checked = true; cb.dispatchEvent(new Event("change")); }
+    const U = IM().unidadesTexto(); if (!U) return;
+    const d = U.doc, b = d.body, mk = (tag, txt) => { const e = d.createElement(tag); e.textContent = txt; return e; };
+    if (!b.textContent.trim()) b.innerHTML = "";
+    let foco;
+    if (tipo === "pagina" || tipo === "paginah") foco = b.appendChild(mk("p", tipo === "paginah" ? MARCAS.h : SENT));
+    else if (tipo === "titulo") foco = b.appendChild(mk("h2", "Nuevo título"));
+    else { const l = d.createElement("ol"), li = mk("li", "Elemento de la lista"); li.setAttribute("data-list", "bullet"); l.appendChild(li); b.appendChild(l); foco = li; }
+    pendingEdit = listaUnidades(d).indexOf(foco);
+    IM().aplicarUnidades(d); ocupado();
+  }
+  function herr(k) {
+    const U = IM().unidadesTexto(), u = U && U.units[k]; if (!u) return "";
+    const tag = u.li ? (u.el.getAttribute("data-list") === "ordered" || (!u.el.getAttribute("data-list") && u.parent.nodeName === "OL") ? "ol" : "ul") : u.el.nodeName.toLowerCase();
+    const al = (/ql-align-(center|right|justify)/.exec(u.el.className) || [0, "left"])[1];
+    const b = (att, val, cur, txt) => `<button type="button" data-${att}="${val}" class="${cur === val ? "on" : ""}">${txt}</button>`;
+    return `<label>Estilo del párrafo</label>
+      <div class="ve-grid" id="vh_tipo">${b("t", "p", tag, "Texto")}${b("t", "h1", tag, "Título 1")}${b("t", "h2", tag, "Título 2")}${b("t", "h3", tag, "Título 3")}${b("t", "ul", tag, "• Lista")}${b("t", "ol", tag, "1. Lista")}</div>
+      <label>Alineación</label>
+      <div class="ve-grid" id="vh_al">${b("a", "left", al, "Izq.")}${b("a", "center", al, "Centro")}${b("a", "right", al, "Der.")}${b("a", "justify", al, "Justif.")}</div>
+      <label>Color del texto seleccionado</label>
+      <div class="ve-sw" id="vh_col">${COLORES.map(c => `<button type="button" data-col="${c}" style="background:${c}" title="${c}"></button>`).join("")}</div>
+      <label>Organizar</label>
+      <div class="ve-row"><button type="button" id="vh_up">↑ Subir</button><button type="button" id="vh_dn">↓ Bajar</button><button type="button" id="vh_dup">Duplicar</button></div>
+      <button type="button" class="ve-btn" id="vh_pg">⤓ Empezar página nueva debajo</button>
+      <button type="button" class="ve-btn" id="vh_pgh">⤓ Empezar página horizontal debajo</button>`;
+  }
+  function enlazarHerr(k) {
+    side.querySelectorAll("#vh_tipo button").forEach(b => b.addEventListener("click", () => mutar(k, (u, d) => cambiarTipo(u, d, b.dataset.t))));
+    side.querySelectorAll("#vh_al button").forEach(b => b.addEventListener("click", () => mutar(k, u => {
+      u.el.className = u.el.className.replace(/\bql-align-\w+\b/g, "").trim();
+      if (b.dataset.a !== "left") u.el.classList.add("ql-align-" + b.dataset.a);
+      return u.el;
+    })));
+    side.querySelectorAll("#vh_col button").forEach(b => b.addEventListener("click", () => {
+      document.execCommand("styleWithCSS", false, true); document.execCommand("foreColor", false, b.dataset.col); document.execCommand("styleWithCSS", false, false);
+    }));
+    const mover = d => mutar(k, u => { const s = d < 0 ? u.el.previousElementSibling : u.el.nextElementSibling; if (!s) return null; if (d < 0) s.before(u.el); else s.after(u.el); return u.el; });
+    $("vh_up").addEventListener("click", () => mover(-1));
+    $("vh_dn").addEventListener("click", () => mover(1));
+    $("vh_dup").addEventListener("click", () => mutar(k, u => { const c = u.el.cloneNode(true); u.el.after(c); return c; }));
+    $("vh_pg").addEventListener("click", () => mutar(k, (u, d) => saltoDebajo(u, d)));
+    $("vh_pgh").addEventListener("click", () => mutar(k, (u, d) => saltoDebajo(u, d, MARCAS.h)));
+  }
+
   /* ─── ubicación de imágenes ─── */
   function fijarUbicacion(it, v) {
     if (v === "fin") it.after = null;
@@ -4702,6 +5000,20 @@ body.ve-open{ overflow:hidden; }
   /* ─── panel lateral ─── */
   function inspector() {
     const it = sel != null ? itemDe(sel) : null;
+    if (saltoSel != null && !editing) {
+      const Us = IM().unidadesTexto(), tm = Us && Us.units[saltoSel] ? tipoMarca(Us.units[saltoSel].el) : "n";
+      side.innerHTML = `<h4>Página nueva</h4>
+        <p class="ve-hint">Esta hoja empieza en blanco; lo que agregues debajo de la marca aparecerá en ella.</p>
+        <label>Orientación</label>
+        <div class="ve-grid" id="vs_or" style="grid-template-columns:repeat(3,1fr)"><button type="button" data-o="n" class="${tm === "n" ? "on" : ""}">Igual</button><button type="button" data-o="v" class="${tm === "v" ? "on" : ""}">Vertical</button><button type="button" data-o="h" class="${tm === "h" ? "on" : ""}">Horizontal</button></div>
+        <p class="ve-hint">La orientación se aplica al Word descargado; esta vista previa siempre se dibuja vertical.</p>
+        <button type="button" class="ve-btn" id="vs_add">＋ Agregar párrafo debajo</button>
+        <button type="button" class="ve-btn danger" id="vs_del">🗑 Quitar el salto de página</button>`;
+      side.querySelectorAll("#vs_or button").forEach(b => b.addEventListener("click", () => mutar(saltoSel, u => { u.el.textContent = MARCAS[b.dataset.o]; })));
+      $("vs_add").addEventListener("click", () => { const k = saltoSel; saltoSel = null; mutar(k, (u, d) => { const p = d.createElement("p"); p.textContent = "Nuevo párrafo"; u.el.after(p); return p; }); });
+      $("vs_del").addEventListener("click", () => { const k = saltoSel; saltoSel = null; mutar(k, u => { u.el.remove(); }); });
+      return;
+    }
     if (editing) {
       const ps = IM().parrafos(), p = ps.find(x => x.idx === editing.k);
       side.innerHTML = `
@@ -4710,7 +5022,9 @@ body.ve-open{ overflow:hidden; }
           <button type="button" data-c="bold" title="Negrita (Ctrl+B)"><b>B</b></button>
           <button type="button" data-c="italic" title="Cursiva (Ctrl+I)"><i>I</i></button>
           <button type="button" data-c="underline" title="Subrayado (Ctrl+U)"><u>U</u></button>
+          <button type="button" data-c="strikeThrough" title="Tachado"><s>S</s></button>
         </div>
+        ${herr(editing.k)}
         <button type="button" class="ve-btn" id="vt_add">＋ Agregar párrafo debajo</button>
         <button type="button" class="ve-btn danger" id="vt_del">🗑 Quitar este párrafo</button>
         <button type="button" class="ve-btn primary" id="vt_ok">Listo</button>
@@ -4721,6 +5035,7 @@ body.ve-open{ overflow:hidden; }
       $("vt_add").addEventListener("click", () => agregarParrafo(k));
       $("vt_del").addEventListener("click", () => quitarParrafo(k));
       $("vt_ok").addEventListener("click", () => cerrarEdicion(true));
+      enlazarHerr(k);
       return;
     }
     if (it) {
@@ -4765,10 +5080,21 @@ body.ve-open{ overflow:hidden; }
         <li><b>Imágenes:</b> haz clic para seleccionarlas; arrástralas entre párrafos o a la izquierda / derecha de la hoja.</li>
         <li>El marco, encabezado y pie de la plantilla se muestran en todas las páginas, pero no se editan aquí.</li>
       </ul>
+      ${layout ? `<label>Páginas (${layout.pages.length})</label><div class="ve-pages" id="vd_pgs">${layout.pages.map((_, i) => `<button type="button" data-pg="${i}">${i + 1}</button>`).join("")}</div>` : ""}
+      <label>Agregar</label>
+      <button type="button" class="ve-btn primary" id="vd_pag">＋ Nueva página</button>
+      <button type="button" class="ve-btn" id="vd_pagh">＋ Nueva página horizontal</button>
+      <button type="button" class="ve-btn" id="vd_tit">＋ Título</button>
+      <button type="button" class="ve-btn" id="vd_lst">＋ Lista</button>
       <button type="button" class="ve-btn" id="vd_img">＋ Agregar imagen</button>
       <button type="button" class="ve-btn" id="vd_txt">＋ ${hayTexto ? "Agregar párrafo al final" : "Agregar texto adicional"}</button>`;
     $("vd_img").addEventListener("click", () => $("ve_file").click());
     $("vd_txt").addEventListener("click", () => agregarParrafo(null));
+    $("vd_pag").addEventListener("click", () => agregarFinal("pagina"));
+    $("vd_pagh").addEventListener("click", () => agregarFinal("paginah"));
+    $("vd_tit").addEventListener("click", () => agregarFinal("titulo"));
+    $("vd_lst").addEventListener("click", () => agregarFinal("lista"));
+    side.querySelectorAll("#vd_pgs button").forEach(b => b.addEventListener("click", () => { const g = geo(); scroll.scrollTo({ top: stage.offsetTop + g.Y(+b.dataset.pg, 0) - 12, behavior: "smooth" }); }));
   }
   function quitarImagen(it) {
     const arr = IM().items(), i = arr.indexOf(it); if (i < 0) return;
@@ -4793,7 +5119,514 @@ body.ve-open{ overflow:hidden; }
   });
   window.addEventListener("resize", () => { if (E.activo && layout) { fitPendiente = true; DocxViewerEngine.setZoom(layout.zoom + 0.0001); } });
 
+  /* ─── navegación por teclado (sin mouse) ─── */
+  let kbIdx = null;
+  const itemsNav = () => [...layer.querySelectorAll(".ve-hit.ve-txt, .ve-hit.ve-img")]
+    .sort((a, b) => parseFloat(a.style.top) - parseFloat(b.style.top) || parseFloat(a.style.left) - parseFloat(b.style.left));
+  function marcarKb() {
+    layer.querySelectorAll(".ve-kb").forEach(x => x.classList.remove("ve-kb"));
+    if (kbIdx == null) return;
+    const L = itemsNav(), h = L[Math.min(kbIdx, L.length - 1)];
+    if (h) h.classList.add("ve-kb");
+  }
+  function navegar(d) {
+    if (!E.activo || !layout) return;
+    cerrarEdicion(true);
+    const L = itemsNav(); if (!L.length) return;
+    let i = kbIdx;
+    if (i == null && sel != null) i = L.findIndex(x => x.classList.contains("ve-img") && +x.dataset.uid === sel);
+    if (i == null || i < 0) i = d > 0 ? 0 : L.length - 1; else i = (i + d + L.length) % L.length;
+    kbIdx = i;
+    const h = L[i];
+    if (h.classList.contains("ve-img")) seleccionar(+h.dataset.uid);
+    else if (sel != null) {
+      sel = null;
+      layer.querySelectorAll(".ve-img").forEach(el => { el.classList.remove("sel"); const x = el.querySelector(".ve-handle"); if (x) x.remove(); });
+      inspector();
+    }
+    marcarKb();
+    h.scrollIntoView({ block: "center", inline: "nearest" });
+    estado(h.classList.contains("ve-img") ? "Imagen seleccionada (↑↓ mover · Supr quitar)" : "Texto marcado · Enter para editar");
+  }
+  function editarKb() {
+    if (!E.activo || kbIdx == null) return;
+    const h = itemsNav()[kbIdx];
+    if (h && h.classList.contains("ve-txt")) empezarEdicion(+h.dataset.k, null, true);
+  }
+  E.nav = navegar; E.editar = editarKb;
+  E.zoom = d => layout && DocxViewerEngine.setZoom(layout.zoom + d);
+  E.ajustar = () => $("ve_fit").click();
+  E.deshacer = () => $("ve_undo").click();
+  E.rehacer = () => $("ve_redo").click();
+  E.estado = () => ({ sel, editing: !!editing, salto: saltoSel });
+
   E.abrir = abrir; E.cerrar = cerrar;
+})();
+</script>
+
+
+<!-- ═══════════════ EXPORTAR A PDF (EXPERIMENTAL): usa el mismo motor de la vista previa ═══════════════ -->
+<style>
+/* ═══════════════ EXPORTAR A PDF (experimental) ═══════════════ */
+.pdf-box{ background:var(--surface); border:1.5px solid rgba(200,137,58,.35); border-radius:var(--r-m); padding:1rem 1.1rem; display:flex; flex-direction:column; gap:.75rem; }
+.pdf-btn{ display:flex; align-items:center; justify-content:center; gap:10px; width:100%; padding:.85rem 1rem; border:2px solid var(--amber); background:transparent; color:var(--amber); border-radius:var(--r-s); font:700 .95rem 'DM Sans',sans-serif; cursor:pointer; transition:all .25s var(--smooth); }
+.pdf-btn em{ font-style:normal; font-size:.62rem; letter-spacing:.06em; text-transform:uppercase; background:var(--rust-l); color:var(--rust); padding:2px 8px; border-radius:99px; }
+.pdf-btn:hover:not(:disabled){ background:var(--amber); color:#fff; transform:translateY(-1px); }
+.pdf-btn:hover:not(:disabled) em{ background:rgba(255,255,255,.25); color:#fff; }
+.pdf-btn:disabled{ opacity:.5; cursor:not-allowed; }
+.pdf-opts{ display:flex; flex-direction:column; gap:.55rem; font-size:.8rem; color:var(--ink-m); }
+.pdf-opts label{ display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.pdf-opts select{ padding:6px 8px; border:1.5px solid rgba(28,25,23,.12); border-radius:6px; background:#fff; font:inherit; }
+.pdf-opts .pdf-chk{ justify-content:flex-start; cursor:pointer; }
+.pdf-opts input[type=checkbox]{ width:auto; margin:0; accent-color:var(--amber); cursor:pointer; }
+.pdf-note{ margin:0; font-size:.72rem; line-height:1.5; color:var(--ink-faint); }
+@media(max-width:899px){
+  .pdf-box{ background:transparent; border:0; padding:0; align-self:flex-end; }
+  .pdf-opts, .pdf-note{ display:none; }
+  .pdf-btn{ width:48px; height:48px; padding:0; border-radius:50%; font-size:0; gap:0; background:var(--surface); box-shadow:0 4px 14px rgba(0,0,0,.18); }
+  .pdf-btn span{ font-size:1.4rem; }
+  .pdf-btn em{ display:none; }
+}
+</style>
+
+<script>
+(function () {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const PX_A_PT = 0.75;                 // 1 px de layout (96 ppp) = 0.75 pt
+  const CALIDAD_JPEG = 0.92;
+
+  /* ═══════════════ Escritor de PDF mínimo ═══════════════ */
+  const enc = new TextEncoder();
+  const ascii = s => enc.encode(s);
+  const num = n => (Math.round(n * 100) / 100).toString();
+
+  // Texto «WinAnsi» (la codificación de la fuente estándar Helvetica) con escapes de PDF
+  const CP1252 = { 0x20AC: 0x80, 0x201A: 0x82, 0x0192: 0x83, 0x201E: 0x84, 0x2026: 0x85, 0x2020: 0x86, 0x2021: 0x87, 0x02C6: 0x88, 0x2030: 0x89, 0x0160: 0x8A, 0x2039: 0x8B, 0x0152: 0x8C, 0x017D: 0x8E, 0x2018: 0x91, 0x2019: 0x92, 0x201C: 0x93, 0x201D: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97, 0x02DC: 0x98, 0x2122: 0x99, 0x0161: 0x9A, 0x203A: 0x9B, 0x0153: 0x9C, 0x017E: 0x9E, 0x0178: 0x9F };
+  function cadenaPdf(texto) {
+    const bytes = [];
+    for (const ch of String(texto).normalize("NFC")) {
+      const cp = ch.codePointAt(0);
+      let b;
+      if (cp === 0xA0) b = 0x20;
+      else if (cp < 0x20) b = 0x20;
+      else if (cp < 0x80 || (cp >= 0xA1 && cp <= 0xFF)) b = cp;
+      else b = CP1252[cp] || 0x3F;
+      if (b === 0x28 || b === 0x29 || b === 0x5C) bytes.push(0x5C);   // ( ) \
+      bytes.push(b);
+    }
+    return Uint8Array.from(bytes);
+  }
+  // Cadena UTF-16BE en hexadecimal (para el título del documento, con acentos)
+  function hexUtf16(texto) {
+    let h = "FEFF";
+    for (let i = 0; i < texto.length; i++) h += texto.charCodeAt(i).toString(16).padStart(4, "0");
+    return "<" + h.toUpperCase() + ">";
+  }
+
+  // Mide con Arial (mismas métricas que Helvetica) para ajustar el ancho del texto invisible
+  const medidor = document.createElement("canvas").getContext("2d");
+  function anchoNatural(t) {
+    medidor.font = `${t.bold ? "bold " : ""}${t.size}px Arial, Helvetica, "Liberation Sans", sans-serif`;
+    return medidor.measureText(t.text).width;
+  }
+
+  function capaTexto(textos, hPt) {
+    const partes = [];
+    for (const t of textos) {
+      if (!t.text || !t.text.trim()) continue;
+      const natural = anchoNatural(t);
+      let tz = natural > 0 && t.w > 0 ? (t.w / natural) * 100 : 100;
+      tz = Math.max(20, Math.min(400, tz));
+      const x = t.x * PX_A_PT, y = hPt - (t.y + t.size * 0.8) * PX_A_PT, size = Math.max(1, t.size * PX_A_PT);
+      partes.push(ascii(`BT\n3 Tr\n/${t.bold ? "F2" : "F1"} ${num(size)} Tf\n${num(tz)} Tz\n1 0 0 1 ${num(x)} ${num(y)} Tm\n(`));
+      partes.push(cadenaPdf(t.text));
+      partes.push(ascii(") Tj\nET\n"));
+    }
+    return partes;
+  }
+
+  function unir(partes) {
+    let n = 0; partes.forEach(p => { n += p.length; });
+    const out = new Uint8Array(n); let o = 0;
+    partes.forEach(p => { out.set(p, o); o += p.length; });
+    return out;
+  }
+
+  /* páginas: [{ jpeg:Uint8Array, wPx, hPx, wPt, hPt, texts:[] }]  →  Uint8Array con el PDF */
+  function construirPdf(paginas, titulo) {
+    const chunks = [], offs = [];
+    let largo = 0;
+    const push = b => { chunks.push(b); largo += b.length; };
+    const obj = (n, partes) => { offs[n] = largo; push(ascii(`${n} 0 obj\n`)); partes.forEach(push); push(ascii("\nendobj\n")); };
+
+    push(ascii("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"));
+    const total = 5 + paginas.length * 3;
+    const kids = paginas.map((_, i) => `${6 + i * 3} 0 R`).join(" ");
+    const ahora = new Date(), p2 = n => String(n).padStart(2, "0");
+    const fecha = `D:${ahora.getFullYear()}${p2(ahora.getMonth() + 1)}${p2(ahora.getDate())}${p2(ahora.getHours())}${p2(ahora.getMinutes())}${p2(ahora.getSeconds())}`;
+
+    obj(1, [ascii("<< /Type /Catalog /Pages 2 0 R >>")]);
+    obj(2, [ascii(`<< /Type /Pages /Kids [${kids}] /Count ${paginas.length} >>`)]);
+    obj(3, [ascii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")]);
+    obj(4, [ascii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")]);
+    obj(5, [ascii(`<< /Title ${hexUtf16(titulo)} /Producer (Generador de Formatos) /CreationDate (${fecha}) >>`)]);
+
+    paginas.forEach((p, i) => {
+      const nPag = 6 + i * 3, nCont = nPag + 1, nImg = nPag + 2;
+      obj(nPag, [ascii(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${num(p.wPt)} ${num(p.hPt)}] /Resources << /XObject << /Im0 ${nImg} 0 R >> /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${nCont} 0 R >>`)]);
+      const contenido = unir([ascii(`q\n${num(p.wPt)} 0 0 ${num(p.hPt)} 0 0 cm\n/Im0 Do\nQ\n`), ...capaTexto(p.texts, p.hPt)]);
+      obj(nCont, [ascii(`<< /Length ${contenido.length} >>\nstream\n`), contenido, ascii("\nendstream")]);
+      obj(nImg, [ascii(`<< /Type /XObject /Subtype /Image /Width ${p.wPx} /Height ${p.hPx} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n`), p.jpeg, ascii("\nendstream")]);
+    });
+
+    const xref = largo;
+    let tabla = `xref\n0 ${total + 1}\n0000000000 65535 f \n`;
+    for (let n = 1; n <= total; n++) tabla += String(offs[n]).padStart(10, "0") + " 00000 n \n";
+    push(ascii(tabla + `trailer\n<< /Size ${total + 1} /Root 1 0 R /Info 5 0 R >>\nstartxref\n${xref}\n%%EOF\n`));
+    return unir(chunks);
+  }
+
+  const canvasAJpeg = cv => new Promise((ok, fail) => cv.toBlob(async b => {
+    if (!b) return fail(new Error("el navegador no pudo codificar la página (¿demasiado grande?)"));
+    ok(new Uint8Array(await b.arrayBuffer()));
+  }, "image/jpeg", CALIDAD_JPEG));
+
+  // Mismo documento que genera el botón «Generar Documento» (con equipo, imágenes, etc.)
+  async function prepararDocumentoPDF() {
+    const opts = recopilarDatosFormulario();
+    if (!opts) throw new Error("Completa el formulario antes de exportar.");
+    const blob = await procesarDesdeGithub(opts);
+    const filename = `${opts.evidencia.replace(/\s+/g, "_")}_${opts.nombre.replace(/\s+/g, "_")}__${opts.materia.replace(/\s+/g, "_")}_C${opts.compFile || opts.compNum}.docx`;
+    return { blob, filename };
+  }
+
+  /* ═══════════════ Interfaz ═══════════════ */
+  const caja = document.createElement("div");
+  caja.className = "pdf-box";
+  caja.id = "pdf_box";
+  caja.innerHTML = `
+    <button type="button" class="pdf-btn" id="pdf_btn"><span aria-hidden="true">📄</span> Exportar a PDF <em>experimental</em></button>
+    <div class="pdf-opts">
+      <label>Calidad
+        <select id="pdf_dpi">
+          <option value="150">Normal · 150 ppp</option>
+          <option value="200" selected>Alta · 200 ppp</option>
+          <option value="300">Máxima · 300 ppp</option>
+        </select>
+      </label>
+      <label class="pdf-chk"><input type="checkbox" id="pdf_text" checked> Texto seleccionable y buscable</label>
+    </div>
+    <p class="pdf-note">Usa el mismo motor de la vista previa: el PDF se ve como ella. Si la plantilla usa una fuente que tu equipo no tiene, se sustituye igual que en la vista previa.</p>`;
+  const generar = $("generar_btn");
+  generar.insertAdjacentElement("afterend", caja);
+
+  const btn = $("pdf_btn");
+  let trabajando = false;
+  async function exportar() {
+    if (trabajando) return;
+    if (!validar()) return;
+    trabajando = true; btn.disabled = true; generar.disabled = true;
+    try {
+      showLoading("PDF: preparando el documento…");
+      const { blob, filename } = await prepararDocumentoPDF();
+
+      showLoading("PDF: maquetando las páginas…");
+      await DocxViewerEngine.loadBlob(blob, "exportacion_pdf.docx");
+      if (!DocxViewerEngine.getLayout().pages.length) throw new Error("el motor de renderizado no pudo maquetar el documento (revisa la vista previa).");
+
+      const scale = (parseInt($("pdf_dpi").value, 10) || 200) / 96;
+      const conTexto = $("pdf_text").checked;
+      const paginas = [];
+      await DocxViewerEngine.exportPages(scale, async (cv, meta, i, total) => {
+        showLoading(`PDF: generando página ${i + 1} de ${total}…`);
+        const jpeg = await canvasAJpeg(cv);
+        paginas.push({ jpeg, wPx: cv.width, hPx: cv.height, wPt: meta.w * PX_A_PT, hPt: meta.h * PX_A_PT, texts: conTexto ? meta.texts : [] });
+        cv.width = cv.height = 0;                // libera memoria
+        await new Promise(r => setTimeout(r, 0)); // deja respirar a la interfaz
+      });
+
+      const titulo = filename.replace(/\.docx$/i, "").replace(/_/g, " ");
+      const pdf = construirPdf(paginas, titulo);
+      const nombre = filename.replace(/\.docx$/i, ".pdf");
+      saveAs(new Blob([pdf], { type: "application/pdf" }), nombre);
+      const mb = (pdf.length / 1048576).toFixed(1);
+      showSuccess(`✓ PDF generado (${paginas.length} página${paginas.length === 1 ? "" : "s"}, ${mb} MB): ${nombre}`);
+    } catch (e) {
+      console.error(e);
+      showError("No se pudo exportar el PDF: " + e.message);
+    } finally {
+      trabajando = false; btn.disabled = false; generar.disabled = false;
+    }
+  }
+  btn.addEventListener("click", exportar);
+
+  window.PdfExport = { exportar, construirPdf };   // también sirve para depuración
+})();
+</script>
+
+<!-- ═══════════════ TECLADO: atajos y navegación sin mouse ═══════════════ -->
+<style>
+:focus-visible{ outline:3px solid #C8893A !important; outline-offset:2px !important; }
+.ve-hit.ve-kb{ outline:2px dashed #C8893A; outline-offset:2px; background:rgba(200,137,58,.12); }
+#kb_fab{ position:fixed; left:14px; bottom:14px; z-index:9000; border:0; border-radius:99px; padding:8px 14px; background:#1C1917; color:#EDE8DF; font:600 .75rem 'DM Sans',sans-serif; cursor:pointer; box-shadow:0 4px 14px rgba(0,0,0,.25); }
+#kb_fab kbd{ background:rgba(255,255,255,.15); border-radius:4px; padding:1px 6px; margin-left:6px; font:500 .7rem 'DM Mono',monospace; }
+#ve_overlay.open ~ #kb_fab{ display:none; }
+#kb_toast{ position:fixed; left:50%; top:16px; transform:translateX(-50%) translateY(-140%); z-index:40000; background:#1C1917; color:#EDE8DF; padding:9px 16px; border-radius:10px; font:500 .82rem 'DM Sans',sans-serif; transition:transform .25s ease; pointer-events:none; box-shadow:0 8px 24px rgba(0,0,0,.3); }
+#kb_toast.show{ transform:translateX(-50%) translateY(0); }
+#kb_overlay{ position:fixed; inset:0; z-index:30000; display:none; align-items:flex-start; justify-content:center; padding:8vh 16px 16px; background:rgba(28,25,23,.55); }
+#kb_overlay.open{ display:flex; }
+.kb-box{ width:min(640px,100%); max-height:80vh; display:flex; flex-direction:column; background:#FAF8F4; border-radius:16px; box-shadow:0 24px 56px rgba(0,0,0,.35); overflow:hidden; font-family:'DM Sans',sans-serif; color:#1C1917; }
+.kb-box header{ padding:14px 16px 10px; border-bottom:1px solid rgba(28,25,23,.1); }
+.kb-box header h2{ font:700 1rem 'Playfair Display',serif; margin-bottom:8px; }
+.kb-box input{ width:100%; padding:9px 12px; border:1.5px solid rgba(28,25,23,.15); border-radius:8px; font:inherit; background:#fff; }
+#kb_list{ list-style:none; margin:0; padding:6px; overflow:auto; }
+#kb_list li{ display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:8px; font-size:.86rem; cursor:pointer; }
+#kb_list li.grp{ cursor:default; font:700 .65rem 'DM Sans',sans-serif; letter-spacing:.1em; text-transform:uppercase; color:#9A9490; padding:10px 10px 2px; }
+#kb_list li.info{ cursor:default; color:#5C5751; }
+#kb_list li.on{ background:rgba(200,137,58,.18); }
+#kb_list li span{ flex:1; }
+#kb_list kbd{ font:500 .72rem 'DM Mono',monospace; background:#fff; border:1px solid rgba(28,25,23,.18); border-bottom-width:2px; border-radius:5px; padding:1px 7px; white-space:nowrap; }
+.kb-box footer{ padding:8px 16px; font-size:.72rem; color:#5C5751; border-top:1px solid rgba(28,25,23,.1); }
+@media(max-width:620px){ #kb_fab{ display:none; } }
+</style>
+
+<script>
+(function () {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const EV = () => window.EditorVisual || {};
+  const veAbierto = () => !!EV().activo;
+  const modalAbierto = () => !!document.querySelector(".modal-overlay.active");
+  const MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
+  const ALT = MAC ? "⌥" : "Alt";
+
+  /* ─── utilidades ─── */
+  let tToast = null;
+  function toast(msg) {
+    const t = $("kb_toast"); t.textContent = msg; t.classList.add("show");
+    clearTimeout(tToast); tToast = setTimeout(() => t.classList.remove("show"), 1800);
+  }
+  const visible = el => !!el && el.getClientRects().length > 0;
+  function ir(el, nombre) {
+    if (!visible(el)) { toast("No disponible ahora: " + nombre); return false; }
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.focus({ preventScroll: true });
+    toast("→ " + nombre);
+    return true;
+  }
+  const clic = (el, nombre) => { if (!el || el.disabled) { toast("No disponible ahora: " + nombre); return; } el.click(); };
+
+  /* ─── comandos ─── */
+  const A = code => ({ alt: true, code });
+  const cmds = [
+    { g: "Ir a…", k: ALT + "+1", keys: [A("Digit1")], t: "Datos del alumno", run: () => ir($("nombre"), "Datos del alumno") },
+    { g: "Ir a…", k: ALT + "+F", keys: [A("KeyF")], t: "Fecha de entrega", run: () => ir($("fecha"), "Fecha") },
+    { g: "Ir a…", k: ALT + "+2", keys: [A("Digit2")], t: "Asignatura (materia)", run: () => ir($("asignatura_select"), "Asignatura") },
+    { g: "Ir a…", k: ALT + "+3", keys: [A("Digit3")], t: "Competencia", run: () => {
+        const b = document.querySelector("#comp_grid .comp-btn.active") || document.querySelector("#comp_grid .comp-btn");
+        if (visible(b)) ir(b, "Competencia"); else ir($("comp_manual_num"), "Competencia"); } },
+    { g: "Ir a…", k: ALT + "+4", keys: [A("Digit4")], t: "Indicadores alcanzados", run: () => ir(document.querySelector("#ind_grid .ind-btn"), "Indicadores") },
+    { g: "Ir a…", k: ALT + "+5", keys: [A("Digit5")], t: "Evidencia de aprendizaje", run: () => ir($("evidencia"), "Evidencia") },
+    { g: "Ir a…", k: ALT + "+6", keys: [A("Digit6")], t: "Texto adicional (activa y escribe)", run: () => {
+        const c = $("insertar_texto_adicional");
+        if (!c.checked) { c.checked = true; c.dispatchEvent(new Event("change", { bubbles: true })); }
+        document.querySelectorAll(".ql-toolbar button, .ql-toolbar .ql-picker-label").forEach(b => { b.tabIndex = 0; });
+        setTimeout(() => { try { quill.focus(); toast("→ Texto adicional (Esc para salir)"); } catch (e) {} }, 60); } },
+    { g: "Ir a…", k: ALT + "+B", keys: [A("KeyB")], t: "Barra de formato del texto adicional", run: () => {
+        const c = $("insertar_texto_adicional");
+        if (!c.checked) { toast("Activa primero el texto adicional (" + ALT + "+6)"); return; }
+        document.querySelectorAll(".ql-toolbar button, .ql-toolbar .ql-picker-label").forEach(b => { b.tabIndex = 0; });
+        ir(document.querySelector(".ql-toolbar button"), "Barra de formato"); } },
+    { g: "Ir a…", k: ALT + "+7", keys: [A("Digit7")], t: "Imágenes (Enter para elegir archivos)", run: () => ir($("im_drop"), "Imágenes") },
+    { g: "Ir a…", k: ALT + "+8", keys: [A("Digit8")], t: "Equipo (activa el modo equipo)", run: () => {
+        if (!document.body.classList.contains("tm-on")) { const b = document.querySelector('[data-m="equipo"]'); if (b) b.click(); }
+        setTimeout(() => ir($("tm_select"), "Equipo"), 50); } },
+    { g: "Ir a…", k: ALT + "+Q", keys: [A("KeyQ")], t: "Cambiar modo Individual ⇄ Equipo", run: () => {
+        const eq = document.body.classList.contains("tm-on");
+        const b = document.querySelector('[data-m="' + (eq ? "individual" : "equipo") + '"]');
+        if (b) { b.click(); toast("Modo " + (eq ? "individual" : "equipo")); } } },
+    { g: "Acciones", k: ALT + "+G  /  Ctrl+Enter", keys: [A("KeyG"), { ctrl: true, code: "Enter" }], t: "Generar documento Word (.docx)", run: () => clic($("generar_btn"), "Generar") },
+    { g: "Acciones", k: ALT + "+P", keys: [A("KeyP")], t: "Exportar a PDF", run: () => clic($("pdf_btn"), "PDF") },
+    { g: "Acciones", k: ALT + "+V", keys: [A("KeyV")], t: "Mostrar / ocultar vista previa", run: () => { try { toggleVistaPrvia(); } catch (e) {} } },
+    { g: "Acciones", k: ALT + "+R", keys: [A("KeyR")], t: "Actualizar vista previa", run: () => clic($("dv_refreshBtn"), "Actualizar") },
+    { g: "Acciones", k: ALT + "+W", keys: [A("KeyW")], t: "Enfocar la vista previa (↑↓ para desplazar)", run: () => {
+        if (!visible($("dv_viewport"))) { try { toggleVistaPrvia(); } catch (e) {} setTimeout(() => ir($("dv_viewport"), "Vista previa"), 300); } else ir($("dv_viewport"), "Vista previa"); } },
+    { g: "Acciones", k: ALT + "+N", keys: [A("KeyN")], t: "Nueva materia personalizada", run: () => { try { openMateriaModal(); } catch (e) {} } },
+    { g: "Editor visual", k: ALT + "+E", keys: [A("KeyE")], t: "Abrir / cerrar el editor visual", both: true, run: () => { const E = EV(); if (!E.abrir) return; E.activo ? E.cerrar() : E.abrir(); } },
+    { g: "Editor visual", k: "] / [", ve: true, plain: true, t: "Elemento siguiente / anterior (textos e imágenes)", run: () => EV().nav(1) },
+    { g: "Editor visual", k: "Enter", ve: true, plain: true, t: "Editar el texto marcado (Enter guarda · Esc cancela)", run: () => EV().editar() },
+    { g: "Editor visual", k: "↑ ↓", ve: true, info: true, t: "Con una imagen elegida: moverla entre párrafos · sin selección: desplazar" },
+    { g: "Editor visual", k: "Supr", ve: true, info: true, t: "Quitar la imagen elegida" },
+    { g: "Editor visual", k: "+  −  0", ve: true, plain: true, t: "Acercar · alejar · ajustar al ancho", run: () => EV().ajustar() },
+    { g: "Editor visual", k: "Ctrl+Z / Ctrl+Y", ve: true, info: true, t: "Deshacer / rehacer" },
+    { g: "Editor visual", k: "Esc", ve: true, info: true, t: "Soltar selección · si no hay nada, cerrar el editor" },
+    { g: "Navegación", k: "Tab / Shift+Tab", form: true, info: true, t: "Campo siguiente / anterior" },
+    { g: "Navegación", k: "← → ↑ ↓", form: true, info: true, t: "Moverse entre competencias e indicadores" },
+    { g: "Navegación", k: "0–9", form: true, info: true, t: "Con el foco en competencias: marcar o quitar ese número" },
+    { g: "Navegación", k: "A – F", form: true, info: true, t: "Con el foco en indicadores: marcar / desmarcar la letra" },
+    { g: "Navegación", k: "Esc", form: true, info: true, t: "Salir del texto adicional · cerrar ventanas" },
+    { g: "Ayuda", k: ALT + "+H  /  Ctrl+K  /  ?", keys: [A("KeyH"), { ctrl: true, code: "KeyK" }], both: true, t: "Abrir esta lista de atajos (también sirve de buscador de comandos)", run: () => abrirAyuda() }
+  ];
+  const keyMatch = (e, k) => e.code === k.code && !!k.alt === e.altKey && !!k.ctrl === (e.ctrlKey || e.metaKey) && !e.shiftKey;
+
+  /* ─── panel de ayuda / paleta ─── */
+  const ov = document.createElement("div");
+  ov.id = "kb_overlay"; ov.setAttribute("role", "dialog"); ov.setAttribute("aria-modal", "true"); ov.setAttribute("aria-label", "Atajos de teclado");
+  ov.innerHTML = '<div class="kb-box"><header><h2>⌨ Atajos de teclado</h2><input id="kb_filter" type="text" placeholder="Escribe para buscar un comando…" autocomplete="off" aria-label="Buscar comando"></header><ul id="kb_list" role="listbox"></ul><footer>↑↓ elegir · Enter ejecutar · Esc cerrar</footer></div>';
+  document.body.appendChild(ov);
+  const fab = document.createElement("button");
+  fab.type = "button"; fab.id = "kb_fab"; fab.innerHTML = 'Atajos<kbd>' + ALT + '+H</kbd>';
+  fab.addEventListener("click", () => abrirAyuda());
+  document.body.appendChild(fab);
+  const tt = document.createElement("div"); tt.id = "kb_toast"; tt.setAttribute("role", "status"); document.body.appendChild(tt);
+
+  let prevFoco = null, visibles = [], idx = 0;
+  const abierta = () => ov.classList.contains("open");
+  function pintarLista() {
+    const q = $("kb_filter").value.trim().toLowerCase(), ve = veAbierto();
+    visibles = cmds.filter(c => (ve ? (c.ve || c.both) : !c.ve) && (!c.form || !ve) && (!q || (c.t + " " + c.k + " " + c.g).toLowerCase().includes(q)));
+    let html = "", g = "";
+    visibles.forEach((c, i) => {
+      if (c.g !== g) { g = c.g; html += '<li class="grp" role="presentation">' + g + "</li>"; }
+      html += '<li role="option" data-i="' + i + '" class="' + (c.info ? "info" : "") + '"><span>' + c.t + "</span><kbd>" + c.k + "</kbd></li>";
+    });
+    $("kb_list").innerHTML = html || '<li class="info">Sin resultados</li>';
+    idx = Math.max(0, visibles.findIndex(c => !c.info));
+    marcar();
+  }
+  function marcar() {
+    $("kb_list").querySelectorAll("li.on").forEach(x => x.classList.remove("on"));
+    const li = $("kb_list").querySelector('li[data-i="' + idx + '"]');
+    if (li) { li.classList.add("on"); li.scrollIntoView({ block: "nearest" }); }
+  }
+  function mover(d) {
+    if (!visibles.length) return;
+    let i = idx, n = 0;
+    do { i = (i + d + visibles.length) % visibles.length; n++; } while (visibles[i].info && n <= visibles.length);
+    idx = i; marcar();
+  }
+  function abrirAyuda() {
+    if (abierta()) return;
+    prevFoco = document.activeElement;
+    $("kb_filter").value = ""; pintarLista();
+    ov.classList.add("open");
+    setTimeout(() => $("kb_filter").focus(), 0);
+  }
+  function cerrarAyuda(restaurar) {
+    ov.classList.remove("open");
+    if (restaurar !== false && prevFoco && prevFoco.focus) try { prevFoco.focus(); } catch (e) {}
+  }
+  function ejecutar(c) {
+    if (!c || c.info || !c.run) return;
+    cerrarAyuda(false);
+    setTimeout(c.run, 30);
+  }
+  $("kb_filter").addEventListener("input", pintarLista);
+  $("kb_list").addEventListener("click", e => { const li = e.target.closest("li[data-i]"); if (li) ejecutar(visibles[+li.dataset.i]); });
+  ov.addEventListener("mousedown", e => { if (e.target === ov) cerrarAyuda(); });
+
+  /* ─── teclado global ─── */
+  const esCampo = el => !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
+
+  document.addEventListener("keydown", e => {
+    /* 1) panel de ayuda abierto */
+    if (abierta()) {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cerrarAyuda(); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); mover(1); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); mover(-1); }
+      else if (e.key === "Enter") { e.preventDefault(); ejecutar(visibles[idx]); }
+      else if (e.key === "Tab") { e.preventDefault(); }
+      else if (cmds[cmds.length - 1].keys.some(k => keyMatch(e, k))) { e.preventDefault(); cerrarAyuda(); }
+      return;
+    }
+
+    const campo = esCampo(document.activeElement);
+    const sinMod = !e.altKey && !e.ctrlKey && !e.metaKey;
+
+    /* 2) ventanas modales de la app */
+    if (modalAbierto()) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if ($("materia_modal").classList.contains("active")) { try { closeMateriaModal(); } catch (x) {} }
+        else { const t = $("tm_modal"); if (t) t.classList.remove("active"); }
+      }
+      return;
+    }
+
+    /* 3) comandos con Alt / Ctrl */
+    for (const c of cmds) {
+      if (!c.keys || !c.keys.some(k => keyMatch(e, k))) continue;
+      e.preventDefault();
+      if (veAbierto() && !c.both && !c.ve) { toast("Cierra el editor visual primero (Esc)"); return; }
+      c.run(); return;
+    }
+    if (e.key === "F1") { e.preventDefault(); abrirAyuda(); return; }
+    if (e.key === "?" && !campo && !e.ctrlKey && !e.altKey) { e.preventDefault(); abrirAyuda(); return; }
+
+    /* 4) editor visual */
+    if (veAbierto()) {
+      const E = EV(), ov2 = $("ve_overlay");
+      if (e.key === "Tab") {                                   // el foco no se escapa a la página de atrás
+        const f = [...ov2.querySelectorAll("button, input, select, textarea, [contenteditable=true], [tabindex='0']")].filter(x => !x.disabled && visible(x));
+        if (f.length) {
+          const first = f[0], last = f[f.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !ov2.contains(document.activeElement))) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && (document.activeElement === last || !ov2.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
+        }
+        return;
+      }
+      if (campo) return;
+      const st = E.estado ? E.estado() : {};
+      const libre = document.activeElement === document.body || document.activeElement === $("ve_scroll") || $("ve_layer").contains(document.activeElement);
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && ["z", "y"].includes(e.key.toLowerCase())) { e.preventDefault(); e.key.toLowerCase() === "z" && !e.shiftKey ? E.deshacer() : E.rehacer(); return; }
+      if (!sinMod) return;
+      if (e.key === "Escape" && st.sel == null && !st.editing && st.salto == null) { e.preventDefault(); E.cerrar(); return; }
+      if (e.key === "]") { e.preventDefault(); E.nav(1); }
+      else if (e.key === "[") { e.preventDefault(); E.nav(-1); }
+      else if (e.key === "Enter" && libre && !st.editing) { e.preventDefault(); E.editar(); }
+      else if (e.key === "+" || e.key === "=") { e.preventDefault(); E.zoom(0.1); }
+      else if (e.key === "-" || e.key === "_") { e.preventDefault(); E.zoom(-0.1); }
+      else if (e.key === "0") { e.preventDefault(); E.ajustar(); }
+      else if (libre && st.sel == null && !st.editing) {
+        const s = $("ve_scroll");
+        if (e.key === "ArrowDown") { e.preventDefault(); s.scrollBy({ top: 80 }); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); s.scrollBy({ top: -80 }); }
+        else if (e.key === "PageDown") { e.preventDefault(); s.scrollBy({ top: s.clientHeight * .9 }); }
+        else if (e.key === "PageUp") { e.preventDefault(); s.scrollBy({ top: -s.clientHeight * .9 }); }
+        else if (e.key === "Home") { e.preventDefault(); s.scrollTo({ top: 0 }); }
+        else if (e.key === "End") { e.preventDefault(); s.scrollTo({ top: s.scrollHeight }); }
+      }
+      return;
+    }
+
+    /* 5) texto adicional (Quill): Esc devuelve el foco al formulario */
+    if (e.key === "Escape" && e.target.closest && e.target.closest(".ql-editor")) {
+      e.preventDefault(); $("insertar_texto_adicional").focus(); toast("Saliste del editor de texto"); return;
+    }
+
+    /* 6) rejillas de competencias e indicadores */
+    const b = e.target.closest && e.target.closest("#comp_grid .comp-btn, #ind_grid .ind-btn");
+    if (b && sinMod) {
+      const lista = [...b.parentNode.querySelectorAll("button")], i = lista.indexOf(b);
+      const donde = { ArrowRight: i + 1, ArrowDown: i + 1, ArrowLeft: i - 1, ArrowUp: i - 1, Home: 0, End: lista.length - 1 }[e.key];
+      if (donde !== undefined) { e.preventDefault(); const n = lista[Math.max(0, Math.min(lista.length - 1, donde))]; if (n) n.focus(); return; }
+      if (b.classList.contains("ind-btn") && /^[a-zA-Z]$/.test(e.key)) {
+        const t = lista.find(x => (x.dataset.letra || "").toUpperCase() === e.key.toUpperCase());
+        if (t) { e.preventDefault(); t.focus(); t.click(); toast("Indicador " + t.dataset.letra + (t.classList.contains("active") ? " marcado" : " desmarcado")); }
+      } else if (b.classList.contains("comp-btn") && /^\d$/.test(e.key)) {
+        e.preventDefault();
+        grid.buf = (grid.t && Date.now() - grid.t < 700 ? grid.buf : "") + e.key; grid.t = Date.now();
+        const t = lista.find(x => x.dataset.num === String(+grid.buf)) || lista.find(x => x.dataset.num === e.key);
+        if (t) { t.focus(); t.click(); toast("Competencia " + t.dataset.num + (t.classList.contains("active") ? " marcada" : " desmarcada")); }
+      }
+    }
+  }, true);
+  const grid = { buf: "", t: 0 };
+
+  /* ─── vista previa accesible: el visor se puede enfocar para desplazarlo con flechas ─── */
+  const vp = $("dv_viewport");
+  if (vp) { vp.tabIndex = 0; vp.setAttribute("aria-label", "Vista previa del documento (usa las flechas para desplazar)"); }
 })();
 </script>
 
